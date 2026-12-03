@@ -60,7 +60,7 @@ python3 scripts/diagram.py examples/swimlane.json -o build/swimlane.html --check
 # 2. 只校验，不写文件
 python3 scripts/diagram.py examples/swimlane.json --check
 
-# 3. 跑回归测试（6 份示例往返 + 异常输入 + 版本检查）
+# 3. 跑回归测试（6 份示例往返 + 异常输入 + 更新检查）
 python3 tests/test_roundtrip.py
 python3 tests/test_update.py
 ```
@@ -77,32 +77,21 @@ python3 tests/test_update.py
 
 ---
 
-## 版本与更新
+## 检查更新
 
-仓库发新版本时，本机会知道，但**不会自己动任何东西**。
+提交推送到默认分支后，用户就能检查更新。日常更新跟踪 Git 提交，无需维护版本号或创建 GitHub Release。
 
 ```bash
 python3 scripts/check_update.py
 ```
 
-- 当前是最新版：**什么都不打印**，退出码 0。
-- 上游有新版本：打印三行——新版本号、Release 链接、一条 `git pull --ff-only` 命令。是否执行由你决定。
-- 同一个新版本只提示一次，之后静默，除非加 `--always`。
+- **Git 安装**从本地 `HEAD` 读取提交号。跟踪上游默认分支的检出可以手动运行 `git pull --ff-only`。
+- **GitHub ZIP 安装**从归档自动填写的 `REVISION` 读取提交号。检查命令会给出对应提交的 ZIP 链接，下载后可手动替换原目录。
+- **检查结果**只在本地提交落后时提示，并附上提交比较链接。分叉、联网失败和缺少可识别提交号时，检查静默退出。没有提交号的普通目录副本可以换用 Git 克隆或 GitHub 源码 ZIP。
 
-机制：
+结果默认缓存在 `~/.cache/diagram-production/` 下，有效期 24 小时。同一个上游提交只提示一次。用 `--always` 重复显示提示，`--ttl=0` 刷新缓存，`--quiet` 只检查和缓存，或用 `--repo=OWNER/NAME` 指定上游。设置 `DIAGRAM_PRODUCTION_NO_UPDATE_CHECK=1` 可关闭检查。
 
-| 项 | 做法 |
-| --- | --- |
-| 本地版本 | 读 `SKILL.md` 里的 `metadata.version` |
-| 远端版本 | GitHub 的 latest release，取不到就退到最新 tag |
-| 缓存 | `~/.cache/diagram-production/update-check.json`，24 小时有效 |
-| 网络失败 | 静默返回 0，不重试、不报错、不阻塞画图 |
-| 缓存过期 + 联网失败 | 静默。过期的版本信息不当成事实 |
-| 完全关闭 | 环境变量 `DIAGRAM_PRODUCTION_NO_UPDATE_CHECK=1` |
-
-可选参数：`--quiet`（只更新缓存不打印）、`--always`（忽略"已提示过"）、`--ttl=秒`（改缓存有效期）、`--repo=OWNER/NAME`（换检查的仓库）。
-
-给 agent 用的时候，这一节写在 `SKILL.md` 最前面：每次会话第一次画图前跑一次 `check_update.py`，有输出就转述给用户，然后**继续干活**，不等确认。
+`v1.0.7` 是旧版检查器可以发现的过渡 Release。升级一次后，即可通过提交检查后续更新。
 
 ---
 
@@ -295,7 +284,7 @@ scripts/
   diagram.py                 渲染 + 校验（主入口）
   extract_svg.py             从已有 HTML/SVG 反解出 JSON
   verify_render.py           比对两张图的结构
-  check_update.py            查上游有没有新版本（只读，不动文件）
+  check_update.py            检查上游提交，只提醒
 examples/                    6 份可直接运行的示例
 references/
   diagram-types.md           怎么选图类型
@@ -305,7 +294,7 @@ references/
   legacy-svg.md              旧格式判定规则
 tests/
   test_roundtrip.py          渲染 → 反解 → 重渲染的一致性回归
-  test_update.py             版本检查（离线运行，不联网）
+  test_update.py             更新检查（离线运行）
 ```
 
 ---

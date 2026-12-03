@@ -1,82 +1,69 @@
 #!/usr/bin/env python3
-"""Report whether a newer release exists upstream. Never modifies anything."""
+"""Report a newer upstream commit without changing the installed skill."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
-import urllib.error
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "diagram-production"
-CACHE_FILE = CACHE_DIR / "update-check.json"
-RELEASES_URL = "https://api.github.com/repos/{repo}/releases/latest"
-TAGS_URL = "https://api.github.com/repos/{repo}/tags"
+API_URL = "https://api.github.com/repos/{repo}"
 DEFAULT_REPO = "sandrewzq/diagram-production"
 DEFAULT_TTL = 86400
 NETWORK_TIMEOUT = 4.0
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 
 
 def env_flag(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+    return (os.environ.get(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def local_version() -> str:
-    """The version shipped with this checkout: SKILL.md metadata first, VERSION file second."""
-    skill = ROOT / "SKILL.md"
-    if skill.is_file():
-        head = skill.read_text(encoding="utf-8")[:2000]
-        match = re.search(r"^\s*version:\s*[\"']?([0-9][0-9A-Za-z.\-+]*)[\"']?\s*$", head, re.M)
-        if match:
-            return match.group(1)
-    version_file = ROOT / "VERSION"
-    if version_file.is_file():
-        return version_file.read_text(encoding="utf-8").strip()
-    return "0.0.0"
-
-
-def version_key(version: str) -> tuple:
-    """(numeric core, released flag, prerelease chunks); a plain release outranks a prerelease."""
-    text = version.strip().lstrip("vV")
-    match = re.match(r"^([0-9]+(?:\.[0-9]+)*)([-+].*)?$", text)
-    if match:
-        core = tuple(int(part) for part in match.group(1).split("."))
-        suffix = match.group(2)
-        if not suffix:
-            return core, 1, ()
-        chunks = tuple((1, int(item), "") if item.isdigit() else (0, 0, item)
-                       for item in re.split(r"[.\-+]", suffix.lstrip("-+")) if item)
-        return core, 0, chunks
-    chunks = tuple((1, int(item), "") if item.isdigit() else (0, 0, item)
-                   for item in re.split(r"[.\-+]", text) if item)
-    return (), 0, chunks
-
-
-def is_newer(remote: str, local: str) -> bool:
-    remote_core, remote_released, remote_pre = version_key(remote)
-    local_core, local_released, local_pre = version_key(local)
-    width = max(len(remote_core), len(local_core))
-    pad = lambda core: core + (0,) * (width - len(core))
-    return (pad(remote_core), remote_released, remote_pre) > (pad(local_core), local_released, local_pre)
-
-
-def read_cache() -> dict:
+def local_commit(where: Path, checkout: bool) -> str | None:
     try:
-        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        if checkout:
+            result = subprocess.run(
+                ["git", "-C", str(where), "rev-parse", "--verify", "HEAD^{commit}"],
+                capture_output=True, text=True, check=True, timeout=2,
+            )
+            value = result.stdout.strip()
+        else:
+            value = (where / "REVISION").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return None
+    return value if COMMIT_ID.fullmatch(value) else None
+
+
+def read_cache(path: Path) -> dict:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return payload if isinstance(payload, dict) else {}
 
 
-def write_cache(payload: dict) -> None:
+def write_cache(path: Path, payload: dict) -> None:
+    temporary = None
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        CACHE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream)
+        temporary.replace(path)
     except OSError:
         pass
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def fetch_json(url: str) -> dict | list | None:
@@ -86,95 +73,93 @@ def fetch_json(url: str) -> dict | list | None:
     })
     try:
         with urllib.request.urlopen(request, timeout=NETWORK_TIMEOUT) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError):
+            return json.load(response)
+    except (OSError, ValueError):
         return None
 
 
-def remote_version(repo: str) -> tuple[str, str] | None:
-    """Latest published tag and its page, or None when the network says nothing usable."""
-    release = fetch_json(RELEASES_URL.format(repo=repo))
-    if isinstance(release, dict):
-        tag = str(release.get("tag_name") or "").strip()
-        if tag and not release.get("draft"):
-            return tag, str(release.get("html_url") or "")
-    tags = fetch_json(TAGS_URL.format(repo=repo))
-    if isinstance(tags, list):
-        for entry in tags:
-            tag = str(entry.get("name") or "").strip() if isinstance(entry, dict) else ""
-            if tag and re.match(r"^v?\d", tag):
-                return tag, f"https://github.com/{repo}/releases/tag/{tag}"
-    return None
-
-
-def cached_remote(cache: dict, ttl: int, repo: str) -> tuple[str, str] | None:
-    """Fresh value from the cache, or a fresh-enough value even if this call cannot reach GitHub."""
-    if cache.get("repo") != repo:
+def upstream_check(repo: str, local: str) -> tuple[str, bool] | None:
+    api = API_URL.format(repo=repo)
+    commits = fetch_json(f"{api}/commits?per_page=1")
+    if not isinstance(commits, list) or not commits or not isinstance(commits[0], dict):
         return None
+    remote = commits[0].get("sha")
+    if not isinstance(remote, str) or not COMMIT_ID.fullmatch(remote):
+        return None
+    if local == remote:
+        return remote, False
+
+    # The second page retains comparison status without the potentially large file diff.
+    comparison = fetch_json(f"{api}/compare/{local}...{remote}?per_page=1&page=2")
+    if not isinstance(comparison, dict):
+        return None
+    status = comparison.get("status")
+    if status not in ("ahead", "behind", "diverged", "identical"):
+        return None
+    return remote, status == "ahead"
+
+
+def resolve(repo: str, local: str, ttl: int, cache_file: Path) -> dict:
+    cache = read_cache(cache_file)
     checked = cache.get("checked_at")
-    tag = cache.get("remote")
-    if not isinstance(checked, (int, float)) or not tag:
-        return None
-    if time.time() - checked > ttl:
-        return None
-    return str(tag), str(cache.get("url") or "")
+    remote = cache.get("remote")
+    if (ttl and cache.get("local") == local and isinstance(checked, (int, float))
+            and 0 <= time.time() - checked < ttl
+            and isinstance(remote, str) and COMMIT_ID.fullmatch(remote)
+            and isinstance(cache.get("available"), bool)):
+        return cache
 
-
-def resolve(ttl: int, repo: str) -> tuple[str, str] | None:
-    cache = read_cache()
-    fresh = cached_remote(cache, ttl, repo)
-    if fresh:
-        return fresh
-    fetched = remote_version(repo)
-    if fetched:
-        write_cache({"repo": repo, "remote": fetched[0], "url": fetched[1],
-                     "checked_at": time.time(), "notified": cache.get("notified", "")})
-        return fetched
-    # Stale knowledge is not knowledge: an expired entry plus an unreachable host stays silent.
-    return None
+    check = upstream_check(repo, local)
+    if check is None:
+        return {}
+    remote, available = check
+    fresh = {
+        "local": local, "remote": remote, "available": available,
+        "checked_at": time.time(), "notified": cache.get("notified"),
+    }
+    write_cache(cache_file, fresh)
+    return fresh
 
 
 def main(argv: list[str]) -> int:
     quiet = "--quiet" in argv or "-q" in argv
     always = "--always" in argv
     ttl = DEFAULT_TTL
-    repo = os.environ.get("DIAGRAM_PRODUCTION_REPO", DEFAULT_REPO)
+    repo = os.environ.get("DIAGRAM_PRODUCTION_REPO") or DEFAULT_REPO
     for argument in argv:
         if argument.startswith("--ttl="):
-            try:
+            with suppress(ValueError):
                 ttl = max(0, int(argument.split("=", 1)[1]))
-            except ValueError:
-                pass
         elif argument.startswith("--repo="):
             repo = argument.split("=", 1)[1].strip() or DEFAULT_REPO
     if "--help" in argv or "-h" in argv:
         print("usage: check_update.py [--quiet] [--always] [--ttl=SECONDS] [--repo=OWNER/NAME]")
-        print("Reports a newer upstream release. Read-only: it never installs, pulls, or edits files.")
+        print("Reports newer upstream commits. Leaves the installed skill untouched.")
         return 0
-    if env_flag("DIAGRAM_PRODUCTION_NO_UPDATE_CHECK"):
-        return 0
-
-    local = local_version()
-    latest = resolve(ttl, repo)
-    if not latest:
-        return 0
-    tag, url = latest
-    if not is_newer(tag, local):
+    if env_flag("DIAGRAM_PRODUCTION_NO_UPDATE_CHECK") or not re.fullmatch(r"[\w-]+/[\w.-]+", repo, re.ASCII):
         return 0
 
-    cache = read_cache()
-    already = str(cache.get("notified") or "") == tag
-    if quiet or (already and not always):
+    where = Path(os.environ.get("DIAGRAM_PRODUCTION_DIR") or ROOT).expanduser().resolve()
+    checkout = (where / ".git").exists()
+    local = local_commit(where, checkout)
+    if local is None:
         return 0
-    write_cache({**cache, "repo": repo, "notified": tag})
-    where = Path(os.environ.get("DIAGRAM_PRODUCTION_DIR") or ROOT)
-    print(f"diagram-production {tag} is available upstream; this copy is {local}.")
-    print(f"  review:  {url or f'https://github.com/{repo}/releases'}")
-    if (where / ".git").exists():
-        print(f"  upgrade: git -C {where} pull --ff-only")
-    else:
-        print(f"  upgrade: download {url or f'https://github.com/{repo}/releases'} and replace this copy")
-    print("  nothing changes until you run it.")
+
+    key = hashlib.sha256(f"{repo}\n{where}".encode("utf-8")).hexdigest()[:24]
+    cache_file = CACHE_DIR / f"commits-{key}.json"
+    state = resolve(repo, local, ttl, cache_file)
+    if not state.get("available") or quiet:
+        return 0
+    remote = state["remote"]
+    if state.get("notified") == remote and not always:
+        return 0
+
+    write_cache(cache_file, {**state, "notified": remote})
+    print(f"diagram-production has an upstream update ({local[:12]} -> {remote[:12]}).")
+    print(f"  changes: https://github.com/{repo}/compare/{local}...{remote}")
+    if checkout:
+        print(f"  Git: run git pull --ff-only in {where} if the checkout tracks the upstream branch.")
+    print(f"  ZIP: download https://github.com/{repo}/archive/{remote}.zip and replace this copy.")
     return 0
 
 

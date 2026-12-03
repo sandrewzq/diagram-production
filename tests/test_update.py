@@ -1,155 +1,117 @@
 #!/usr/bin/env python3
-"""Offline regression test for the update check: no network is ever touched."""
+"""Exercise update checks against simulated GitHub responses, without network access."""
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
-import json
 import os
+import subprocess
+import sys
 import tempfile
-import time
+import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_update
+
+LOCAL = "a" * 40
+REMOTE = "b" * 40
+NEXT = "c" * 40
 
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "check_update.py"
+class UpdateCheckTests(unittest.TestCase):
+    def setUp(self):
+        resources = contextlib.ExitStack()
+        self.addCleanup(resources.close)
+        directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="diagram-update-"))
+        self.where = Path(directory).resolve() / "skill with spaces"
+        self.where.mkdir()
+        self.revision = self.where / "REVISION"
+        self.revision.write_text(LOCAL + "\n", encoding="utf-8")
+        resources.enter_context(patch.dict(os.environ, {
+            "DIAGRAM_PRODUCTION_DIR": str(self.where),
+            "DIAGRAM_PRODUCTION_REPO": "",
+            "DIAGRAM_PRODUCTION_NO_UPDATE_CHECK": "",
+        }))
+        resources.enter_context(patch.object(check_update, "CACHE_DIR", Path(directory) / "cache"))
+        self.fetch = resources.enter_context(patch.object(check_update, "fetch_json"))
+        self.git = resources.enter_context(patch.object(check_update.subprocess, "run"))
 
+    def run_check(self, *argv: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check_update.main(list(argv)), 0)
+        return out.getvalue()
 
-def load(cache_root: Path):
-    """Load the script with its cache directory pointed at a scratch root."""
-    os.environ["XDG_CACHE_HOME"] = str(cache_root)
-    spec = importlib.util.spec_from_file_location("check_update", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    def test_git_worktree_uses_head_and_pins_update_links(self):
+        (self.where / ".git").write_text("gitdir: /unused\n", encoding="utf-8")
+        self.revision.write_text(NEXT, encoding="utf-8")
+        self.git.return_value = subprocess.CompletedProcess([], 0, LOCAL + "\n", "")
+        self.fetch.side_effect = [[{"sha": REMOTE}], {"status": "ahead"}]
+        output = self.run_check()
 
+        api = f"https://api.github.com/repos/{check_update.DEFAULT_REPO}"
+        self.assertEqual([call.args[0] for call in self.fetch.call_args_list], [
+            f"{api}/commits?per_page=1",
+            f"{api}/compare/{LOCAL}...{REMOTE}?per_page=1&page=2",
+        ])
+        self.assertEqual(self.git.call_args.args[0], [
+            "git", "-C", str(self.where), "rev-parse", "--verify", "HEAD^{commit}",
+        ])
+        self.assertIn(f"/compare/{LOCAL}...{REMOTE}", output)
+        self.assertIn(f"/archive/{REMOTE}.zip", output)
+        self.assertIn("git pull --ff-only", output)
 
-def offline(module) -> None:
-    """Any attempt to reach the network fails loudly, proving the test never depends on it."""
-    def refuse(*_args, **_kwargs):
-        raise AssertionError("the update check reached the network")
+    def test_zip_hint_and_notification_cache(self):
+        self.fetch.side_effect = [[{"sha": REMOTE}], {"status": "ahead"}]
+        self.assertEqual(self.run_check("--quiet"), "")
+        output = self.run_check()
+        self.assertIn(f"/archive/{REMOTE}.zip", output)
+        self.assertNotIn("git pull", output)
+        self.assertEqual(self.run_check(), "")
+        self.assertEqual(self.run_check("--always"), output)
+        self.assertEqual(self.fetch.call_count, 2)
+        self.git.assert_not_called()
 
-    module.fetch_json = refuse
+    def test_current_commit_needs_no_comparison(self):
+        self.fetch.return_value = [{"sha": LOCAL}]
+        self.assertEqual(self.run_check("--repo=owner/fork"), "")
+        self.fetch.assert_called_once_with("https://api.github.com/repos/owner/fork/commits?per_page=1")
 
+    def test_diverged_or_ahead_local_copy_is_not_prompted(self):
+        for status in ("diverged", "behind", "identical"):
+            with self.subTest(status=status):
+                self.fetch.side_effect = [[{"sha": REMOTE}], {"status": status}]
+                self.assertEqual(self.run_check("--ttl=0"), "")
 
-def seed(module, tag: str, age: float = 0.0, notified: str = "") -> None:
-    module.CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    module.CACHE_FILE.write_text(json.dumps({
-        "repo": module.DEFAULT_REPO, "remote": tag, "url": "https://example.invalid",
-        "checked_at": time.time() - age, "notified": notified,
-    }), encoding="utf-8")
+    def test_expired_cache_and_network_failure_do_not_repeat_old_update(self):
+        self.fetch.side_effect = [[{"sha": REMOTE}], {"status": "ahead"}, None]
+        self.assertTrue(self.run_check())
+        self.assertEqual(self.run_check("--ttl=0", "--always"), "")
+        self.assertEqual(self.fetch.call_count, 3)
 
+    def test_comparison_failure_recovers_when_available(self):
+        self.fetch.side_effect = [[{"sha": REMOTE}], None, [{"sha": REMOTE}], {"status": "ahead"}]
+        self.assertEqual(self.run_check(), "")
+        self.assertIn(f"/archive/{REMOTE}.zip", self.run_check())
 
-def run(module, *argv: str) -> str:
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        code = module.main(list(argv))
-    if code != 0:
-        raise SystemExit(f"update check should always exit 0, got {code}")
-    return out.getvalue()
+    def test_upgraded_copy_rechecks_with_its_new_commit(self):
+        self.fetch.side_effect = [[{"sha": REMOTE}], {"status": "ahead"}, [{"sha": REMOTE}]]
+        self.assertTrue(self.run_check())
+        self.revision.write_text(REMOTE, encoding="utf-8")
+        self.assertEqual(self.run_check("--always"), "")
+        self.assertEqual(self.fetch.call_count, 3)
 
-
-def check_versions(module) -> None:
-    cases = [
-        ("v1.0.1", "1.0.0", True), ("v1.0.0", "1.0.0", False),
-        ("v1.0.10", "1.0.9", True), ("v1.0.0", "1.0.0-rc1", True),
-        ("v1.0.0-rc2", "1.0.0-rc1", True), ("v1.0", "1.0.0", False),
-        ("v2.0.0", "1.99.99", True), ("1.0.0", "2.0.0", False),
-    ]
-    for remote, local, expected in cases:
-        got = module.is_newer(remote, local)
-        if got is not expected:
-            raise SystemExit(f"is_newer({remote!r}, {local!r}) should be {expected}, got {got}")
-
-
-def check_silent_when_current(module) -> None:
-    seed(module, "v0.0.1")
-    offline(module)
-    if run(module):
-        raise SystemExit("a fresh cache with an older upstream tag must stay silent")
-
-
-def check_reports_newer(module) -> None:
-    seed(module, "v9.9.9")
-    offline(module)
-    output = run(module)
-    if "9.9.9" not in output:
-        raise SystemExit(f"a newer upstream tag must be reported, got {output!r}")
-    if "pull --ff-only" not in output:
-        raise SystemExit(f"the report should name a non-destructive upgrade, got {output!r}")
-    if "nothing changes until you run it" not in output:
-        raise SystemExit("the report should state that nothing is applied automatically")
-    if run(module):
-        raise SystemExit("the same upstream tag must not be reported twice")
-    if "9.9.9" not in run(module, "--always"):
-        raise SystemExit("--always should repeat the report")
-
-
-def check_quiet_and_optout(module) -> None:
-    seed(module, "v9.9.9")
-    offline(module)
-    if run(module, "--quiet"):
-        raise SystemExit("--quiet must print nothing")
-    os.environ["DIAGRAM_PRODUCTION_NO_UPDATE_CHECK"] = "1"
-    try:
-        if run(module, "--always"):
-            raise SystemExit("DIAGRAM_PRODUCTION_NO_UPDATE_CHECK must disable the check")
-    finally:
-        os.environ.pop("DIAGRAM_PRODUCTION_NO_UPDATE_CHECK", None)
-
-
-def check_expiry_triggers_network(module) -> None:
-    seed(module, "v9.9.9", age=module.DEFAULT_TTL + 60)
-    offline(module)
-    try:
-        run(module)
-    except AssertionError:
-        return                                  # the expired entry correctly forced a fresh check
-    raise SystemExit("an expired cache entry should trigger a network check")
-
-
-def check_offline_after_expiry(module) -> None:
-    seed(module, "v9.9.9", age=module.DEFAULT_TTL + 60)
-    module.fetch_json = lambda *_args, **_kwargs: None    # the host answers nothing
-    if run(module):
-        raise SystemExit("an expired entry plus an unreachable host must stay silent")
-
-
-def check_non_git_hint(module) -> None:
-    """A copy that is not a git checkout must be told to download, not to pull."""
-    seed(module, "v9.9.9")
-    offline(module)
-    os.environ["DIAGRAM_PRODUCTION_DIR"] = str(module.CACHE_DIR.parent)
-    try:
-        output = run(module, "--always")
-    finally:
-        os.environ.pop("DIAGRAM_PRODUCTION_DIR", None)
-    if "pull --ff-only" in output:
-        raise SystemExit(f"a non-git copy should not be told to pull, got {output!r}")
-    if "download" not in output:
-        raise SystemExit(f"a non-git copy should be told to download, got {output!r}")
-
-
-def check_local_version(module) -> None:
-    value = module.local_version()
-    if not value or value == "0.0.0":
-        raise SystemExit(f"SKILL.md metadata.version should be readable, got {value!r}")
-
-
-def main() -> int:
-    os.environ.pop("DIAGRAM_PRODUCTION_NO_UPDATE_CHECK", None)
-    with tempfile.TemporaryDirectory(prefix="diagram-update-") as directory:
-        cache_root = Path(directory)
-        for step in (check_versions, check_local_version, check_silent_when_current,
-                     check_reports_newer, check_quiet_and_optout, check_non_git_hint,
-                     check_expiry_triggers_network, check_offline_after_expiry):
-            module = load(cache_root)          # reload so each case starts from a clean cache path
-            module.CACHE_FILE.unlink(missing_ok=True)
-            step(module)
-    print("update-check: PASS")
-    return 0
+    def test_raw_directory_copy_and_opt_out_stay_offline(self):
+        self.revision.write_text("$Format:%H$", encoding="utf-8")
+        self.assertEqual(self.run_check(), "")
+        self.revision.write_text(LOCAL, encoding="utf-8")
+        with patch.dict(os.environ, {"DIAGRAM_PRODUCTION_NO_UPDATE_CHECK": "1"}):
+            self.assertEqual(self.run_check("--always"), "")
+        self.fetch.assert_not_called()
+        self.git.assert_not_called()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main()
