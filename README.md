@@ -202,7 +202,9 @@ python3 scripts/check_update.py
 | `edge-cross` | 连线穿过无关节点的框 |
 | `edge-too-close` | 连线离节点框不到 10 像素 |
 | `edge-through-node` | 连线从自己两端的节点框里穿过去 |
-| `label-overlap` | 两个标签互相压住 |
+| `edge-overlap` | 不同关系的线段重合，或同一分叉的路线分开后又重叠 |
+| `label-overlap` | 标签压住节点或其他标签 |
+| `label-over-edge` | 标签压住连线 |
 | `label-out-of-viewbox` | 标签超出画布 |
 | `label-lane-boundary` | 标签压在泳道分隔线上 |
 | `arrow-off-border` | 箭头落点不在目标节点边框上 |

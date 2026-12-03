@@ -120,7 +120,7 @@ def node_height(node: dict, width: float) -> tuple[float, dict[str, list[str]]]:
     footer_limit = 100000 if fixed_geometry else width - (8 if legacy else 20)
     title = wrap(node.get("title", node.get("id", "")), 15 if kind != "decision" else 13, title_limit, True)
     sub = wrap(node.get("sub", ""), 10.5, sub_limit)
-    meta = wrap(node.get("meta", ""), 8, footer_limit, True)
+    meta = wrap(node.get("meta", ""), 8 if legacy else 9, footer_limit, legacy)
     tag = wrap(node.get("tag", ""), 9, footer_limit, True)
     if "height" in node:
         return float(node["height"]), {"title": title, "sub": sub, "meta": meta, "tag": tag}
@@ -177,7 +177,8 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
             col_widths.append(default_w)
         col_widths[col] = max(col_widths[col], width)
     if not legacy_auto:
-        label_gap = max((text_width(str(edge.get("label", "")), 11) + 24 for edge in spec.get("edges", []) if edge.get("label")), default=0.0)
+        # Leave room for a label beside the turn of an adjacent connector.
+        label_gap = max((text_width(str(edge.get("label", "")), 11) + 40 for edge in spec.get("edges", []) if edge.get("label")), default=0.0)
         col_gap = max(col_gap, label_gap)
 
     lane_specs = lanes or [{"id": "__default__", "name": "", "sub": ""}]
@@ -318,6 +319,9 @@ def center(box: dict) -> tuple[float, float]:
 
 
 PORT_SIDES = ("top", "right", "bottom", "left")
+Point = tuple[float, float]
+Segment = tuple[Point, Point]
+Box = tuple[float, float, float, float]
 
 
 def port_points(box: dict) -> dict[str, tuple[float, float]]:
@@ -355,13 +359,15 @@ def anchor_candidates(box: dict, target: tuple[float, float]) -> list[tuple[str,
 
 
 def port_side_of(box: dict, point: tuple[float, float]) -> str | None:
-    """Which port a routed endpoint sits on, so a hand-written route still reserves its port."""
-    best: tuple[float, str] | None = None
-    for side, (px, py) in port_points(box).items():
-        distance = math.hypot(point[0] - px, point[1] - py)
-        if best is None or distance < best[0]:
-            best = (distance, side)
-    return best[1] if best and best[0] <= 1.0 else None
+    """Identify a border side, including explicit endpoints away from its midpoint."""
+    for side, midpoint in port_points(box).items():
+        axis = int(side in ("left", "right"))
+        if abs(point[1 - axis] - midpoint[1 - axis]) > 1:
+            continue
+        span = 2 if box["kind"] == "decision" else box["height" if axis else "width"]
+        if abs(point[axis] - midpoint[axis]) <= span / 2:
+            return side
+    return None
 
 
 def pick_port(box: dict, target: tuple[float, float], used: dict[str, set[str]], direction: str) -> str:
@@ -382,13 +388,7 @@ def pick_port(box: dict, target: tuple[float, float], used: dict[str, set[str]],
 
 
 def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
-    """Give every edge its own port on each endpoint so two edges never share an arrowhead.
-
-    Edges with a hand-written route keep the ports their route already uses; the rest are
-    assigned in spec order, so an earlier edge keeps the natural anchor and a later edge
-    steps aside. Without this a request arrow into a node's top and a return arrow out of
-    the same top overlap for the first ~18px and the return looks like it starts mid-air.
-    """
+    """Choose sides for automatic edges while respecting explicit routes."""
     cached = layout.get("_port_plan")
     if cached is not None:
         return cached
@@ -400,8 +400,8 @@ def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
         points = edge.get("route")
         if not points:
             continue
-        source = positions.get(edge["from"])
-        target = positions.get(edge["to"])
+        source = positions.get(edge.get("from"))
+        target = positions.get(edge.get("to"))
         if source and len(points) >= 1:
             side = port_side_of(source, (float(points[0][0]), float(points[0][1])))
             if side:
@@ -413,8 +413,8 @@ def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
     for edge in edges:
         if edge.get("route"):
             continue
-        source = positions.get(edge["from"])
-        target = positions.get(edge["to"])
+        source = positions.get(edge.get("from"))
+        target = positions.get(edge.get("to"))
         if not source or not target:
             continue
         start_side = pick_port(source, center(target), used.setdefault(edge["from"], {}), "out")
@@ -480,16 +480,15 @@ def expanded_box(node: dict, margin: float = 0.0) -> tuple[float, float, float, 
             node["x"] + node["width"] + margin, node["y"] + node["height"] + margin)
 
 
-def route_score(layout: dict, edge: dict, points: list[tuple[float, float]]) -> tuple[float, int]:
+def runs_along_border(node: dict, p: Point, q: Point) -> bool:
+    x, y, right, bottom = expanded_box(node)
+    return ((abs(p[1] - q[1]) < 0.5 and min(abs(q[1] - y), abs(q[1] - bottom)) < 1.5)
+            or (abs(p[0] - q[0]) < 0.5 and min(abs(q[0] - x), abs(q[0] - right)) < 1.5))
+
+
+def route_score(layout: dict, edge: dict, points: list[Point]) -> tuple[float, int]:
     positions = layout["positions"]
     score = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(points, points[1:])) + max(0, len(points) - 2) * 7
-    target = positions[edge["to"]]
-    if len(points) >= 2:
-        p, q = points[-2], points[-1]
-        along_top_bottom = abs(p[1] - q[1]) < 0.5 and (abs(q[1] - target["y"]) < 1.5 or abs(q[1] - target["y"] - target["height"]) < 1.5)
-        along_left_right = abs(p[0] - q[0]) < 0.5 and (abs(q[0] - target["x"]) < 1.5 or abs(q[0] - target["x"] - target["width"]) < 1.5)
-        if along_top_bottom or along_left_right:
-            score += 50000
     collisions = 0
     for node_id in {edge.get("from"), edge.get("to")}:
         node = positions.get(node_id)
@@ -498,7 +497,6 @@ def route_score(layout: dict, edge: dict, points: list[tuple[float, float]]) -> 
         inner = (node["x"] + 3, node["y"] + 3, node["x"] + node["width"] - 3, node["y"] + node["height"] - 3)
         if any(segment_hits_box(p, q, inner) for p, q in zip(points, points[1:])):
             collisions += 1
-            score += 200000
     for node_id, node in positions.items():
         if node_id in {edge.get("from"), edge.get("to")}:
             continue
@@ -507,7 +505,6 @@ def route_score(layout: dict, edge: dict, points: list[tuple[float, float]]) -> 
             distance = segment_rect_distance(p, q, near)
             if distance < 0.5:
                 collisions += 1
-                score += 100000
                 break
             if distance < 12:
                 score += (12 - distance) * 45
@@ -534,12 +531,8 @@ def x_route_channels(layout: dict, start_x: float, end_x: float) -> list[float]:
     return sorted(x for x in channels if 12 <= x <= layout["width"] - 12)
 
 
-def auto_route(layout: dict, edge: dict, start: tuple[float, float] | None = None, end: tuple[float, float] | None = None) -> list[tuple[float, float]]:
+def auto_route(layout: dict, edge: dict, start: Point, end: Point, occupied: list[tuple[dict, list[Point]]]) -> list[Point]:
     a, b = layout["positions"][edge["from"]], layout["positions"][edge["to"]]
-    if start is None or end is None:
-        start, end = anchor(a, center(b)), anchor(b, center(a))
-    if straight_clear(a, b, start, end):
-        return [start, end]
     positions = layout["positions"]
     height = layout["height"]
     # The endpoint coordinates themselves are not channels: a channel that equals
@@ -547,19 +540,16 @@ def auto_route(layout: dict, edge: dict, start: tuple[float, float] | None = Non
     y_channels = {(start[1] + end[1]) / 2, start[1] - 18, start[1] + 18, end[1] - 18, end[1] + 18}
     for node in positions.values():
         y_channels.update((node["y"] - 18, node["y"] + node["height"] + 18))
-    candidates: list[list[tuple[float, float]]] = []
+    candidates = [[start, end]] if straight_clear(a, b, start, end) else []
     # A channel outside the node columns is safer than a diagonal or a route through a box.
     for channel in x_route_channels(layout, start[0], end[0]):
         candidates.append(simplify_route([start, (channel, start[1]), (channel, end[1]), end]))
     for channel in sorted(y_channels):
         if 12 <= channel <= height - 12:
             candidates.append(simplify_route([start, (start[0], channel), (end[0], channel), end]))
-    # Keep the old midpoint route as a fallback candidate.
-    mid_x = (start[0] + end[0]) / 2
-    candidates.append(simplify_route([start, (mid_x, start[1]), (mid_x, end[1]), end]))
-    mid_y = (start[1] + end[1]) / 2
-    candidates.append(simplify_route([start, (start[0], mid_y), (end[0], mid_y), end]))
-    return min(candidates, key=lambda candidate: route_score(layout, edge, candidate))
+    return min((points for points in candidates if len(points) >= 2),
+               key=lambda points: occupied_route_score(layout, edge, points, occupied),
+               default=[start, end])
 
 
 def edge_style(layout: dict, edge: dict) -> tuple[str, str, str]:
@@ -573,60 +563,181 @@ def edge_style(layout: dict, edge: dict) -> tuple[str, str, str]:
     return edge.get("color", color), dash, marker
 
 
-def branch_routes(layout: dict) -> dict[int, list[tuple[float, float]]]:
-    """Choose one turn for compatible outgoing edges when each branch has clearance."""
-    cached = layout.get("_branch_routes")
-    if cached is not None:
-        return cached
+def edge_segments(points: list[Point]) -> list[Segment]:
+    return [(p, q) for p, q in zip(points, points[1:]) if p != q]
+
+
+def segment_overlap(first: Segment, second: Segment) -> float:
+    for axis in (0, 1):
+        other = 1 - axis
+        p, q = first
+        r, s = second
+        if max(p[other], q[other], r[other], s[other]) - min(p[other], q[other], r[other], s[other]) < 0.5:
+            return min(max(p[axis], q[axis]), max(r[axis], s[axis])) - max(min(p[axis], q[axis]), min(r[axis], s[axis]))
+    return 0
+
+
+def shared_trunk(layout: dict, edge: dict, other: dict) -> bool:
+    return (edge["from"] == other["from"] and edge["to"] != other["to"]
+            and layout["positions"][edge["from"]]["kind"] != "decision"
+            and edge.get("kind", "flow") == other.get("kind", "flow")
+            and (edge.get("label") or "") == (other.get("label") or "")
+            and not edge_style(layout, edge)[1] and edge_style(layout, edge) == edge_style(layout, other))
+
+
+def routes_overlap(layout: dict, edge: dict, points: list[Point], other: dict, other_points: list[Point]) -> bool:
+    first, second = edge_segments(points), edge_segments(other_points)
+    # A fork may share a prefix. Once either route turns away, they must stay distinct.
+    prefix = 0
+    if shared_trunk(layout, edge, other):
+        for a, b in zip(first, second):
+            if a[0] != b[0] or segment_overlap(a, b) <= 0.5:
+                break
+            prefix += 1
+            if a[1] != b[1]:
+                break
+    return any(segment_overlap(a, b) > 0.5 for i, a in enumerate(first) for j, b in enumerate(second)
+               if i != j or i >= prefix)
+
+
+def occupied_route_score(layout: dict, edge: dict, points: list[Point],
+                         occupied: list[tuple[dict, list[Point]]]) -> tuple[int, bool, int, bool, int, float]:
+    score, collisions = route_score(layout, edge, points)
+    p, q = points[-2:]
+    along_border = runs_along_border(layout["positions"][edge["to"]], p, q)
+    short = math.dist(p, q) < 12 or has_short_approach_dogleg(points)
+    overlap = sum(routes_overlap(layout, edge, points, other, path) for other, path in occupied)
+    crossings = sum(segments_cross(a, b) for a in edge_segments(points)
+                    for _, path in occupied for b in edge_segments(path))
+    return collisions, along_border, overlap, short, crossings, score
+
+
+def segments_cross(first: Segment, second: Segment) -> bool:
+    # Only count an intersection inside both segments. Forks join at a bend.
+    (ax, ay), (bx, by) = first
+    (cx, cy), (dx, dy) = second
+    if abs(ay - by) >= 0.5:
+        ax, ay, bx, by, cx, cy, dx, dy = cx, cy, dx, dy, ax, ay, bx, by
+    return (abs(ay - by) < 0.5 and abs(cx - dx) < 0.5
+            and min(ax, bx) < cx < max(ax, bx) and min(cy, dy) < ay < max(cy, dy))
+
+
+def branch_groups(layout: dict, ports: dict[int, tuple[str, str]]) -> dict[int, list[dict]]:
+    """Group solid branches that can intentionally share a source port and trunk."""
     positions = layout["positions"]
-    ports = port_plan(layout)
     groups = {}
     for edge in layout["spec"].get("edges", []):
         sides = ports.get(id(edge))
-        if sides not in (("right", "left"), ("left", "right")) or edge.get("label"):
+        if sides not in (("right", "left"), ("left", "right")):
             continue
         source, target = positions[edge["from"]], positions[edge["to"]]
         color, dash, marker = edge_style(layout, edge)
-        if dash or source["lane"] != target["lane"]:
+        if dash or source["lane"] != target["lane"] or source["kind"] == "decision":
             continue
-        start, end = port_points(source)[sides[0]], port_points(target)[sides[1]]
-        # An aligned target already has a straight path through any valid fork.
-        if abs(start[1] - end[1]) < 0.5 or (end[0] > start[0]) != (sides[0] == "right"):
-            continue
-        group = (edge["from"], sides[0], target["column"], str(color), marker)
-        groups.setdefault(group, []).append((edge, start, end))
+        group = (edge["from"], sides[0], target["column"], edge.get("kind", "flow"), str(color), marker, str(edge.get("label") or ""))
+        groups.setdefault(group, []).append(edge)
+    return {id(edge): group for group in groups.values()
+            if len(group) > 1 and len({edge["to"] for edge in group}) == len(group) for edge in group}
 
-    routes = {}
-    for branches in groups.values():
-        if len(branches) < 2:
+
+def automatic_endpoints(layout: dict, ports: dict, branches: dict, explicit: list) -> dict[int, list[Point]]:
+    positions = layout["positions"]
+    edges = layout["spec"]["edges"]
+    claims, reserved, endpoints = {}, {}, {}
+    for edge, path in explicit:
+        for key, point in zip(("from", "to"), (path[0], path[-1])):
+            side = port_side_of(positions[edge[key]], point)
+            if side:
+                reserved.setdefault((edge[key], side), []).append(point)
+    for edge in edges:
+        if id(edge) not in ports:
             continue
-        independent = [auto_route(layout, edge, start, end) for edge, start, end in branches]
-        # A common turn should not sacrifice an individual branch's clearance.
-        scores = [route_score(layout, edge, points)[0]
-                  for (edge, _, _), points in zip(branches, independent)]
-        start_x = branches[0][1][0]
-        nearest_end_x = min((end[0] for _, _, end in branches), key=lambda x: abs(x - start_x))
-        left, right = sorted((start_x, nearest_end_x))
-        for channel in x_route_channels(layout, start_x, nearest_end_x):
-            if not left + 12 <= channel <= right - 12:
-                continue
-            candidates = [[start, (channel, start[1]), (channel, end[1]), end]
-                          for _, start, end in branches]
-            for (edge, _, _), points, baseline in zip(branches, candidates, scores):
-                score, collisions = route_score(layout, edge, points)
-                if collisions or score > baseline + 1e-6 or has_short_approach_dogleg(points):
-                    break
-            else:
-                independent = candidates
-                break
-        routes.update((id(edge), points) for (edge, _, _), points in zip(branches, independent))
-    layout["_branch_routes"] = routes
+        endpoints[id(edge)] = [None, None]
+        for end, (key, side) in enumerate(zip(("from", "to"), ports[id(edge)])):
+            group = branches.get(id(edge)) if end == 0 else None
+            claims.setdefault((edge[key], side), {}).setdefault(id(group or edge), []).append((edge, end))
+    for (node_id, side), groups in claims.items():
+        node = positions[node_id]
+        midpoint = port_points(node)[side]
+        axis = int(side in ("left", "right"))
+        ordered = sorted(groups.values(), key=lambda group: sum(
+            center(positions[edge["from" if end else "to"]])[axis] for edge, end in group) / len(group))
+        span = max(0, node["height" if axis else "width"] - 28)
+        count = len(ordered)
+        step = min(22, span / max(count - 1, 1))
+        taken = [point[axis] for point in reserved.get((node_id, side), [])]
+        slots = [midpoint[axis] + (i - (count - 1) / 2) * step for i in range(count)]
+        if taken and span:
+            # Keep as much clearance as the side allows around fixed endpoints.
+            pool = [midpoint[axis] + span * (i / 100 - .5) for i in range(101)]
+            allocated = []
+            for slot in slots:
+                value = min(pool, key=lambda candidate: (
+                    max(0, 14 - min(abs(candidate - used) for used in taken)), abs(candidate - slot)))
+                allocated.append(value)
+                taken.append(value)
+            slots = sorted(allocated)
+        for group, value in zip(ordered, slots):
+            point = midpoint
+            if node["kind"] != "decision":
+                point = (midpoint[0], value) if axis else (value, midpoint[1])
+            for edge, end in group:
+                endpoints[id(edge)][end] = point
+    return endpoints
+
+
+def automatic_routes(layout: dict) -> dict[int, list[Point]]:
+    cached = layout.get("_automatic_routes")
+    if cached is not None:
+        return cached
+    positions = layout["positions"]
+    edges = [edge for edge in layout["spec"]["edges"] if edge.get("from") in positions and edge.get("to") in positions]
+    ports = port_plan(layout)
+    groups = branch_groups(layout, ports)
+    occupied = [(edge, [tuple(map(float, point)) for point in edge["route"]]) for edge in edges if edge.get("route")]
+    endpoints = automatic_endpoints(layout, ports, groups, occupied)
+    routes = {}
+    for edge in edges:
+        if id(edge) not in endpoints or id(edge) in routes:
+            continue
+        group = groups.get(id(edge))
+        if group:
+            start_x = endpoints[id(edge)][0][0]
+            nearest_end_x = min((endpoints[id(branch)][1][0] for branch in group), key=lambda x: abs(x - start_x))
+            left, right = sorted((start_x, nearest_end_x))
+            candidates = []
+            for channel in x_route_channels(layout, start_x, nearest_end_x):
+                if not left + 12 <= channel <= right - 12:
+                    continue
+                paths = []
+                crossings = 0
+                for branch in group:
+                    start, end = endpoints[id(branch)]
+                    path = simplify_route([start, (channel, start[1]), (channel, end[1]), end])
+                    score = occupied_route_score(layout, branch, path, occupied)
+                    if any(score[:4]):
+                        break
+                    crossings += score[4]
+                    paths.append((branch, path))
+                else:
+                    candidates.append((crossings, paths))
+            if candidates:
+                _, paths = min(candidates, key=lambda candidate: candidate[0])
+                routes.update((id(branch), path) for branch, path in paths)
+                occupied.extend(paths)
+        if id(edge) not in routes:
+            path = auto_route(layout, edge, *endpoints[id(edge)], occupied)
+            routes[id(edge)] = path
+            occupied.append((edge, path))
+    layout["_automatic_routes"] = routes
     return routes
 
 
 def route(layout: dict, edge: dict) -> list[tuple[float, float]]:
     if edge.get("route"):
         return [tuple(map(float, point)) for point in edge["route"]]
+    if not layout.get("fixed") and not layout["spec"].get("_legacy_swimlane"):
+        return automatic_routes(layout)[id(edge)]
     a, b = layout["positions"][edge["from"]], layout["positions"][edge["to"]]
     ac, bc = center(a), center(b)
     sides = port_plan(layout).get(id(edge))
@@ -634,9 +745,6 @@ def route(layout: dict, edge: dict) -> list[tuple[float, float]]:
         start, end = port_points(a)[sides[0]], port_points(b)[sides[1]]
     else:
         start, end = anchor(a, bc), anchor(b, ac)
-    if not layout.get("fixed") and not layout["spec"].get("_legacy_swimlane"):
-        planned = branch_routes(layout).get(id(edge))
-        return planned if planned is not None else auto_route(layout, edge, start, end)
     if straight_clear(a, b, start, end):
         return [start, end]
     start_side, end_side = sides if sides else (anchor_side(a, bc), anchor_side(b, ac))
@@ -736,44 +844,6 @@ def sequence_check(layout: dict) -> list[str]:
     return sorted(set(issues))
 
 
-def best_route_segment(points: list[tuple[float, float]]) -> tuple[tuple[float, float], tuple[float, float]]:
-    return max(zip(points, points[1:]), key=lambda pair: abs(pair[0][0] - pair[1][0]) + abs(pair[0][1] - pair[1][1]))
-
-
-def edge_label_position(layout: dict, edge: dict, points: list[tuple[float, float]]) -> tuple[float, float]:
-    (x0, y0), (x1, y1) = best_route_segment(points)
-    if edge.get("label_at"):
-        return float(edge["label_at"][0]), float(edge["label_at"][1])
-    if abs(y0 - y1) < 0.5:
-        base = ((x0 + x1) / 2, y0 - 9)
-    else:
-        base = ((x0 + x1) / 2 + 10, (y0 + y1) / 2)
-    # Pick a nearby position that does not sit on a node. This is deliberately
-    # deterministic so the checker and renderer make the same choice.
-    text = str(edge.get("label", ""))
-    candidates = [base]
-    if abs(y0 - y1) < 0.5:
-        direction = 1 if x1 >= x0 else -1
-        candidates.extend((base[0] + direction * dx, base[1] + dy) for dx in (8, -8, 16, -16) for dy in (0, -14, 14, -28, 28, -42, 42))
-    else:
-        candidates.extend((base[0] + dx, base[1] + dy) for dx in (0, -14, 14, -28, 28) for dy in (-10, 10, -22, 22))
-    best = None
-    for candidate in candidates:
-        rect = label_box(text, candidate[0], candidate[1])
-        overlap = 0
-        for node in layout.get("positions", {}).values():
-            overlap += int(boxes_overlap(rect, (node["x"], node["y"], node["x"] + node["width"], node["y"] + node["height"]), 1))
-        boundary = 0
-        for lane in layout.get("lanes", []):
-            lane_y, lane_h = layout["lane_boxes"][lane["id"]]
-            boundary += int(abs(rect[1] - lane_y) < 4 or abs(rect[3] - lane_y) < 4 or abs(rect[1] - (lane_y + lane_h)) < 4 or abs(rect[3] - (lane_y + lane_h)) < 4)
-        out = int(rect[0] < 0 or rect[1] < 0 or rect[2] > layout["width"] or rect[3] > layout["height"])
-        score = overlap * 10000 + boundary * 3000 + out * 100000 + abs(candidate[0] - base[0]) + abs(candidate[1] - base[1]) * 0.35
-        if best is None or score < best[0]:
-            best = (score, candidate)
-    return best[1] if best else base
-
-
 def label_box(text: str, x: float, y: float) -> tuple[float, float, float, float]:
     width = max(12.0, text_width(text, 11) + 4)
     return x - width / 2, y - 12, x + width / 2, y + 3
@@ -781,6 +851,87 @@ def label_box(text: str, x: float, y: float) -> tuple[float, float, float, float
 
 def boxes_overlap(left: tuple[float, float, float, float], right: tuple[float, float, float, float], margin: float = 0.0) -> bool:
     return left[0] < right[2] + margin and right[0] < left[2] + margin and left[1] < right[3] + margin and right[1] < left[3] + margin
+
+
+def label_candidates(text: str, path: list[Point], prefer_tip: bool):
+    half_width = label_box(text, 0, 0)[2]
+    segments = edge_segments(path)
+    ordered = sorted(segments, key=lambda pair: (abs(pair[0][1] - pair[1][1]) >= 0.5,
+                                                  pair != segments[-1] if prefer_tip else False,
+                                                  -math.dist(*pair)))
+    for (x0, y0), (x1, y1) in ordered:
+        for fraction in (.5, .35, .65, .2, .8):
+            x = x0 + fraction * (x1 - x0)
+            y = y0 + fraction * (y1 - y0)
+            if abs(y1 - y0) < 0.5:
+                yield x, y - 8
+                yield x, y + 17
+                yield x, y - 12
+                yield x, y + 21
+            else:
+                yield x + half_width + 6, y + 4
+                yield x - half_width - 6, y + 4
+
+
+def visible_edge_paths(layout: dict) -> list[tuple[dict, list[Point]]]:
+    positions = layout["positions"]
+    return [(edge, route(layout, edge)) for edge in layout["spec"]["edges"]
+            if edge.get("from") in positions and edge.get("to") in positions]
+
+
+def arrowhead_box(segments: list[Segment]) -> Box | None:
+    if not segments:
+        return None
+    p, tip = segments[-1]
+    # The SVG marker is 7 stroke widths across, with its tip at x=8 and refX=7.
+    scale = 7 * 2.2 / 8
+    axis = int(abs(p[1] - tip[1]) >= 0.5)
+    direction = 1 if tip[axis] > p[axis] else -1
+    low, high = sorted((tip[axis] - 7 * scale * direction, tip[axis] + scale * direction))
+    other = tip[1 - axis]
+    half = 4 * scale
+    return (other - half, low, other + half, high) if axis else (low, other - half, high, other + half)
+
+
+def edge_label_positions(layout: dict, paths: list[tuple[dict, list[Point]]]) -> dict[int, Point]:
+    cached = layout.get("_edge_label_positions")
+    if cached is not None:
+        return cached
+    edge_lines = [edge_segments(path) for _, path in paths]
+    segments = [segment for line in edge_lines for segment in line]
+    markers = [marker for line in edge_lines if (marker := arrowhead_box(line)) is not None]
+    nodes = [expanded_box(node) for node in layout["positions"].values()]
+    placed = [label_box(str(label["text"]), float(label.get("x", 0)), float(label.get("y", 0)))
+              for label in layout["spec"].get("labels", []) if label.get("text")]
+    positions = {}
+    for edge, _ in paths:
+        if edge.get("label") and edge.get("label_at"):
+            point = tuple(map(float, edge["label_at"]))
+            positions[id(edge)] = point
+            placed.append(label_box(str(edge["label"]), *point))
+
+    for edge, path in paths:
+        if not edge.get("label") or id(edge) in positions:
+            continue
+        text = str(edge["label"])
+        prefer_tip = any(shared_trunk(layout, edge, other) for other, _ in paths)
+
+        def score(point: Point) -> tuple:
+            box = label_box(text, *point)
+            outside = box[0] < 0 or box[1] < 0 or box[2] > layout["width"] or box[3] > layout["height"]
+            node_hits = sum(boxes_overlap(box, node, 2) for node in nodes)
+            line_hits = sum(segment_rect_distance(*segment, box) < 2 for segment in segments)
+            marker_hits = sum(boxes_overlap(box, marker, 1) for marker in markers)
+            label_hits = sum(boxes_overlap(box, previous, 2) for previous in placed)
+            lane_hits = sum(box[1] - 2 < y < box[3] + 2 for top, height in layout["lane_boxes"].values()
+                            for y in (top, top + height))
+            return outside, node_hits, line_hits + marker_hits + label_hits, lane_hits
+
+        point = min(label_candidates(text, path, prefer_tip), key=score, default=path[0])
+        positions[id(edge)] = point
+        placed.append(label_box(text, *point))
+    layout["_edge_label_positions"] = positions
+    return positions
 
 
 def check(layout: dict) -> list[str]:
@@ -814,7 +965,9 @@ def check(layout: dict) -> list[str]:
         if node["y"] < by or node["y"] + node["height"] > by + bh:
             issues.append(f"lane-overflow: {node_id}")
         fixed_geometry = bool(node.get("fixed_geometry"))
-        for field, size, bold, limit in (("title", 15, True, 3), ("sub", 10.5, False, 3), ("meta", 8, True, 2), ("tag", 9, True, 2)):
+        legacy_text = bool(node.get("_legacy_compat"))
+        for field, size, bold, limit in (("title", 15, True, 3), ("sub", 10.5, False, 2 if legacy_text else 3),
+                                         ("meta", 8 if legacy_text else 9, legacy_text, 2), ("tag", 9, True, 2)):
             lines = node["lines"][field]
             if not fixed_geometry and len(lines) > limit:
                 issues.append(f"text-too-dense: {node_id}.{field} has {len(lines)} lines")
@@ -822,11 +975,14 @@ def check(layout: dict) -> list[str]:
                 inner = node["width"] - (8 if node.get("_legacy_compat") and field in {"meta", "tag"} else 12 if node.get("_legacy_compat") and field == "sub" else 16 if node.get("_legacy_compat") and field == "title" else 18)
                 if not fixed_geometry and text_width(line, size, bold) > inner:
                     issues.append(f"text-overflow: {node_id}.{field}")
-    port_claims: dict[tuple[str, tuple[float, float]], str] = {}
-    for edge in spec.get("edges", []):
-        if edge.get("from") not in positions or edge.get("to") not in positions:
-            continue
-        points = route(layout, edge)
+    paths = visible_edge_paths(layout)
+    label_positions = edge_label_positions(layout, paths)
+    labels: list[tuple[str, Box]] = []
+    port_claims: dict[tuple[str, Point], str] = {}
+    for index, (edge, points) in enumerate(paths):
+        for other, other_points in paths[:index]:
+            if routes_overlap(layout, edge, points, other, other_points):
+                report(f"edge-overlap: {other['from']} -> {other['to']} / {edge['from']} -> {edge['to']}", visual=True)
         source, target = positions[edge["from"]], positions[edge["to"]]
         if len(points) < 2 or not on_border(source, points[0]):
             report(f"arrow-off-border: {edge.get('from')} start")
@@ -840,8 +996,7 @@ def check(layout: dict) -> list[str]:
             if has_short_approach_dogleg(points):
                 report(f"arrow-short-dogleg: {edge['from']} -> {edge['to']}", visual=True)
             # An arrow that travels along the target border reads as if it is pressing into the box.
-            if ((abs(p[1] - q[1]) < 0.5 and (abs(q[1] - target["y"]) < 1.5 or abs(q[1] - target["y"] - target["height"]) < 1.5)) or
-                    (abs(p[0] - q[0]) < 0.5 and (abs(q[0] - target["x"]) < 1.5 or abs(q[0] - target["x"] - target["width"]) < 1.5))):
+            if runs_along_border(target, p, q):
                 report(f"arrow-runs-along-target-border: {edge['from']} -> {edge['to']}", visual=True)
         for endpoint in (edge["from"], edge["to"]):
             node = positions[endpoint]
@@ -868,8 +1023,9 @@ def check(layout: dict) -> list[str]:
                 report(f"port-shared: {node_id}.{side} takes both an in and an out arrow", visual=True)
             port_claims[(node_id, point)] = direction
         if edge.get("label"):
-            lx, ly = edge_label_position(layout, edge, points)
+            lx, ly = label_positions[id(edge)]
             label_rect = label_box(str(edge["label"]), lx, ly)
+            labels.append((f"{edge['label']} ({edge['from']} -> {edge['to']})", label_rect))
             for node_id, node in positions.items():
                 if boxes_overlap(label_rect, (node["x"], node["y"], node["x"] + node["width"], node["y"] + node["height"]), 1):
                     report(f"label-overlap: {edge.get('label')} / {node_id}", visual=True)
@@ -883,6 +1039,7 @@ def check(layout: dict) -> list[str]:
         if not text:
             continue
         rect = label_box(text, float(label.get("x", 0)), float(label.get("y", 0)))
+        labels.append((text, rect))
         for node_id, node in positions.items():
             if boxes_overlap(rect, (node["x"], node["y"], node["x"] + node["width"], node["y"] + node["height"]), 1):
                 report(f"label-overlap: {text} / {node_id}", visual=True)
@@ -890,6 +1047,18 @@ def check(layout: dict) -> list[str]:
             lane_y, lane_h = layout["lane_boxes"][lane["id"]]
             if abs(rect[3] - lane_y) < 3 or abs(rect[1] - (lane_y + lane_h)) < 3:
                 report(f"label-lane-boundary: {text} / {lane['id']}", visual=True)
+    connectors = [(edge, edge_segments(path)) for edge, path in paths]
+    for index, (label, rect) in enumerate(labels):
+        if rect[0] < 0 or rect[1] < 0 or rect[2] > layout["width"] or rect[3] > layout["height"]:
+            report(f"label-out-of-viewbox: {label}", visual=True)
+        for other_label, other_rect in labels[:index]:
+            if boxes_overlap(rect, other_rect):
+                report(f"label-overlap: {other_label} / {label}", visual=True)
+        for edge, segments in connectors:
+            marker = arrowhead_box(segments)
+            if ((marker and boxes_overlap(rect, marker))
+                    or any(segment_rect_distance(*segment, rect) < 1.1 for segment in segments)):
+                report(f"label-over-edge: {label} / {edge['from']} -> {edge['to']}", visual=True)
     for node in positions.values():
         if node["kind"] == "decision" and not (spec.get("_legacy_extracted") or spec.get("_legacy_swimlane")):
             outgoing = [edge for edge in spec.get("edges", []) if edge.get("from") == node["id"]]
@@ -965,19 +1134,20 @@ def svg(layout: dict) -> str:
             out.append(f'<text class="lane-sub" x="{title_x:.1f}" y="{y + 48:.1f}">{esc(lane["sub"])}</text>')
         if lane.get("stage"):
             out.append(f'<text class="lane-sub" x="34" y="{y + lane_h - 12:.1f}">{esc(lane["stage"])}</text>')
-    for edge in spec.get("edges", []):
-        if edge.get("from") not in positions or edge.get("to") not in positions:
-            continue
-        points = route(layout, edge)
+    paths = visible_edge_paths(layout)
+    label_positions = edge_label_positions(layout, paths)
+    for edge, points in paths:
         color, dash, marker = edge_style(layout, edge)
         path = f'M {points[0][0]:.1f} {points[0][1]:.1f}'
         for p, q in zip(points, points[1:]):
             path += f' H {q[0]:.1f}' if abs(p[1] - q[1]) < 0.5 else f' V {q[1]:.1f}'
         dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
         out.append(f'<path class="edge" d="{path}" fill="none" stroke="{esc(color)}" stroke-width="2.2"{dash_attr} marker-end="url(#{marker})"/>')
+    for edge, _ in paths:
         if edge.get("label"):
-            lx, ly = edge_label_position(layout, edge, points)
-            out.append(f'<text class="edge-label" x="{float(lx):.1f}" y="{float(ly):.1f}" text-anchor="middle" fill="{esc(color)}">{esc(edge["label"])}</text>')
+            lx, ly = label_positions[id(edge)]
+            color, _, _ = edge_style(layout, edge)
+            out.append(f'<text class="edge-label" x="{lx:.1f}" y="{ly:.1f}" text-anchor="middle" style="fill:{esc(color)}">{esc(edge["label"])}</text>')
     rhythm = spec.get("_rhythm") or {}
     title_step = float(rhythm.get("title", 24 if spec.get("_legacy_swimlane") else 18))
     sub_step = float(rhythm.get("sub", 19 if spec.get("_legacy_swimlane") else 21))
@@ -1029,7 +1199,7 @@ def svg(layout: dict) -> str:
             else:
                 sub_y = title_y + sub_step * max(len(title_lines), 1)
                 sub_step_local = 13.0
-            for i, line in enumerate(node["lines"]["sub"][:2]):
+            for i, line in enumerate(node["lines"]["sub"][:2 if spec.get("_legacy_swimlane") else 3]):
                 sub_cls = "decision-sub" if kind == "decision" else "node-sub"
                 out.append(f'<text class="{sub_cls}" x="{cx:.1f}" y="{sub_y + i * sub_step_local:.1f}" text-anchor="middle">{esc(line)}</text>')
         if spec.get("_legacy_swimlane"):

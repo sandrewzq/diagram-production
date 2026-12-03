@@ -241,6 +241,67 @@ def outgoing_branches_share_a_fork(work: Path) -> None:
         raise SystemExit(f"the two branches must share the same turn: {paths[1:]}")
 
 
+def mixed_connector_layout(work: Path) -> None:
+    """Independent relations get separate ports while equivalent labeled branches can share a trunk."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "mixed-connectors.json"
+    output = spec.with_suffix(".html")
+    spec.write_text(json.dumps({
+        "type": "architecture",
+        "nodes": [{"id": node, "column": column} for column, nodes in enumerate(
+            (("author", "installer"), ("source",), ("copy-a", "direct", "copy-z"))) for node in nodes],
+        "edges": [
+            {"from": "author", "to": "source", "label": "write"},
+            {"from": "installer", "to": "source", "label": "install", "kind": "external"},
+            {"from": "source", "to": "copy-a", "label": "mirror"},
+            {"from": "source", "to": "copy-z", "label": "mirror"},
+            {"from": "source", "to": "direct", "label": "read"},
+        ],
+    }), encoding="utf-8")
+    result = run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+    if "warning" in result:
+        raise SystemExit(f"mixed connectors should pass without warnings: {result}")
+    markup = output.read_text(encoding="utf-8")
+    diagram = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+    paths = [element.attrib["d"].split() for element in diagram.findall("./path[@class='edge']")]
+    author, installer, first_copy, second_copy, direct = paths
+    if author[-3:] == installer[-3:]:
+        raise SystemExit(f"incoming connectors share an arrowhead: {paths}")
+    if first_copy[:5] != second_copy[:5] or first_copy[:3] == direct[:3]:
+        raise SystemExit(f"mirror connectors should share a trunk separate from direct reading: {paths}")
+
+
+def connector_collisions_are_reported(work: Path) -> None:
+    """Explicit overlapping routes and labels remain visible to the checker."""
+    spec = work / "connector-collisions.json"
+    fixture = {
+        "type": "architecture",
+        "lanes": [{"id": "fixed", "name": "Fixed geometry", "y": 0, "height": 400}],
+        "nodes": [
+            {"id": "upper", "x": 100, "y": 100},
+            {"id": "lower", "x": 100, "y": 250},
+            {"id": "target", "x": 500, "y": 175},
+        ],
+        "edges": [
+            {"from": "upper", "to": "target", "label": "write", "label_at": [450, 219],
+             "route": [[290, 139], [390, 139], [390, 214], [500, 214]]},
+            {"from": "lower", "to": "target", "label": "install", "label_at": [450, 219], "kind": "external",
+             "route": [[290, 289], [390, 289], [390, 214], [500, 214]]},
+        ],
+    }
+    for legacy in (False, True):
+        fixture["_legacy_extracted"] = legacy
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        result = subprocess.run([PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "--check"],
+                                text=True, capture_output=True)
+        expected = "warning: " if legacy else "  - "
+        if result.returncode != (0 if legacy else 1) or any(
+            expected + name not in result.stdout for name in ("edge-overlap", "label-over-edge", "label-overlap")
+        ):
+            raise SystemExit(f"connector collision checks failed for legacy={legacy}: {result.stdout}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="diagram-roundtrip-") as directory:
         work = Path(directory)
@@ -258,6 +319,8 @@ def main() -> int:
         clipping_edge_is_reported(work)
         shared_port_is_avoided(work)
         outgoing_branches_share_a_fork(work)
+        mixed_connector_layout(work)
+        connector_collisions_are_reported(work)
     print("roundtrip: PASS")
     return 0
 
