@@ -25,7 +25,7 @@
 
 `type` 字段只是描述性标签，写什么都不会影响渲染；真正决定画法的是你给了 `lanes`（走泳道布局）还是 `participants` + `messages`（走时序布局）。
 
-**端口怎么分配**：渲染器按连线在 JSON 里出现的顺序分配端口，优先选择朝向目标的位置，并将进线和出线分开。判断节点的独立出口优先使用不同尖点。判断的多个出口通向同泳道的下一列时，自动布局会尽量把判断节点和可对齐的前置节点放到第一个出口所在的水平线上。
+**端口怎么分配**：判断节点相连时，自动布局会尽量对齐同泳道、相邻列的主路径，并优先给直行连线分配端口。独立出口使用不同尖点，并沿尖点朝外的方向出线。可在判断分支上设置 `"primary": true` 指定主路径。
 
 **什么时候该拆图**：一张图出现两个以上主要阅读方向、或者连线交叉多到看不清，就拆成几张各自聚焦的图。泳道只在「责任归属」或「系统边界」是这张图要讲的东西时才加。
 
@@ -128,7 +128,7 @@ python3 scripts/check_update.py
 - `lanes`（可选）：每条泳道有 `id`、可见的 `name`，可选 `sub`、`style`、`fill`、`stroke`。
 - `nodes`：每个节点需要稳定的 `id`、可见的 `title`，可选 `sub`、`meta`、`tag`、`kind`、`lane`、`column`、`width`、`height`、`fill`、`stroke`。
 - `columns`：手写紧凑格式，每列有可选 `stage` 和 `nodes` 列表，渲染器会转成带列号的节点。两种写法都接受。
-- `edges`：需要 `from` 和 `to`，可选 `label`、`kind`、`color`、`route`、`label_at`。新图不要写 `route`，让自动走线处理。
+- `edges`：需要 `from` 和 `to`，可选 `label`、`kind`、`color`、`primary`、`route`、`label_at`。新图不要写 `route`，让自动走线处理。
 - `legend`（可选）：`{label, color}` 列表，用来解释颜色约定。
 
 节点样式 `kind` 可选值（决定配色）：
@@ -181,7 +181,7 @@ python3 scripts/check_update.py
 
 ## 自动校验
 
-每次渲染完自动跑，共 28 条规则。硬伤让退出码变 1 并打印 FAIL；排版瑕疵只提示 warning，PASS 行会写明有几条。
+每次渲染都会运行校验。使用 `--check` 时，校验失败会打印 FAIL 并以状态码 1 退出。旧图的视觉警告会显示在校验结果里。
 
 **通用几何**
 
@@ -191,6 +191,9 @@ python3 scripts/check_update.py
 | `edge-cross` | 连线穿过无关节点的框 |
 | `edge-too-close` | 连线离节点框不到 10 像素 |
 | `edge-through-node` | 连线穿过起点或终点节点内部，包括判断菱形 |
+| `decision-port-direction` | 连线沿菱形尖点侧向走，或离开尖点前预留的直段不足 |
+| `decision-port-clearance` | 连线转弯后又贴到起点或终点的菱形 |
+| `decision-branches-too-close` | 同一判断的独立分支有紧贴的平行线段 |
 | `edge-overlap` | 不同关系的线段重合，或同一分叉的路线分开后又重叠 |
 | `label-overlap` | 标签压住节点或其他标签 |
 | `label-over-edge` | 标签压住连线 |

@@ -36,7 +36,7 @@ Keep visible labels short. Put source, uncertainty, or implementation detail in 
 - `lanes` is optional. A lane has `id`, visible `name`, optional `sub`, optional `style`, `fill`, and `stroke`.
 - `nodes` is the preferred form. Each node needs a stable `id`, visible `title`, and optional `sub`, `meta`, `tag`, `kind`, `lane`, `column`, `width`, `height`, `fill`, and `stroke`.
 - `columns` is accepted as a compact alternative for hand-authored specs. Each column has an optional `stage` and a `nodes` list; the renderer converts it to nodes with column numbers.
-- `edges` need `from` and `to`. Optional `label`, `kind`, `color`, `route`, and `label_at` control meaning and presentation. Do not add `route` to new specs unless automatic routing cannot express a deliberate exception.
+- `edges` need `from` and `to`. Optional `label`, `kind`, `color`, `primary`, `route`, and `label_at` control meaning and presentation. In automatic layouts, set `"primary": true` on the preferred decision outcome when it leads to the next column in the same lane. Do not add `route` to new specs unless automatic routing cannot express a deliberate exception.
 - `legend` is optional and contains `{label, color}` items for visible edge or node conventions.
 
 The renderer computes positions. Coordinates from a legacy extraction are useful for comparison, but should be removed when starting a new layout so the automatic layout can respond to content changes.

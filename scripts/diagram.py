@@ -13,7 +13,7 @@ import json
 import math
 import os
 import sys
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 PALETTE = {
@@ -160,6 +160,7 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
     max_column = max((int(node.get("column", i)) for i, node in enumerate(nodes)), default=0)
     fixed = bool(nodes) and all("x" in node and "y" in node for node in nodes)
     legacy_auto = bool(spec.get("_legacy_swimlane") and not fixed)
+    positioned_edges = any(edge.get("route") or edge.get("label_at") for edge in edges)
     left, top, right, lane_top, lane_bottom = ((72.0, 12.0, 72.0, 50.0, 34.0) if legacy_auto else (94.0, 82.0, 70.0, 62.0, 40.0))
     col_gap, lane_gap, default_w = ((79.2, 16.0, 150.0) if legacy_auto else (58.0, 20.0, 190.0))
     node_gap = 20.0 if legacy_auto else 18.0
@@ -189,6 +190,14 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
     for node in prepared.values():
         if node["lane"] not in lane_index:
             node["lane"] = lane_ids[0]
+    automatic_spacing = not fixed and not legacy_auto and not positioned_edges
+    if automatic_spacing and not any(lane.get("_h_fixed") or lane.get("height") for lane in lanes):
+        columns = defaultdict(list)
+        for node in prepared.values():
+            columns[node["lane"], node["column"]].append(node)
+        if any(len(group) > 1 and any(node["kind"] == "decision" for node in group) for group in columns.values()):
+            # A vertical tip needs room to leave the diamond and clear the next node.
+            node_gap = 36
     lane_heights: dict[str, float] = {}
     for lane_id in lane_ids:
         largest = 0.0
@@ -237,44 +246,125 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
                 if not fixed:
                     node["x"], node["y"] = col_x[col], y
                 y += node["height"] + node_gap
-    positioned_edges = any(edge.get("route") or edge.get("label_at") for edge in edges)
-    if not fixed and not legacy_auto and not positioned_edges:
-        align_decision_paths(prepared, edges, lane_boxes)
+    aligned_edges = align_decision_paths(prepared, edges, lane_boxes, node_gap) if automatic_spacing else set()
     layout = {"width": width, "height": height, "positions": prepared, "lanes": lane_specs,
               "lane_boxes": lane_boxes, "lane_index": lane_index, "col_x": col_x,
-              "col_widths": col_widths, "top": top, "lane_gap": lane_gap,
+              "col_widths": col_widths, "top": top, "lane_gap": lane_gap, "aligned_edges": aligned_edges,
               "fixed": fixed, "spec": spec}
     return layout, errors
 
 
-def align_decision_paths(positions: dict, edges: list[dict], lane_boxes: dict) -> None:
-    """Align a decision and its single-node lead-in to the first forward branch."""
-    column_counts = Counter((node["lane"], node["column"]) for node in positions.values())
-    outgoing, incoming = defaultdict(list), defaultdict(list)
+def align_decision_paths(positions: dict, edges: list[dict], lane_boxes: dict, gap: float) -> set[int]:
+    """Find a common row for a decision path within the space between neighboring nodes."""
+    columns = defaultdict(list)
+    for node in positions.values():
+        columns[node["lane"], node["column"]].append(node)
+    for nodes in columns.values():
+        nodes.sort(key=lambda node: node["y"])
+
+    outgoing, sources = defaultdict(list), defaultdict(set)
     for edge in edges:
         source, target = positions.get(edge.get("from")), positions.get(edge.get("to"))
         if source is None or target is None or edge.get("kind", "flow") != "flow" or edge.get("dash") or edge.get("ext"):
             continue
         if source["lane"] == target["lane"] != "ext" and target["column"] == source["column"] + 1:
-            outgoing[source["id"]].append(target["id"])
-            incoming[target["id"]].append(source["id"])
+            outgoing[source["id"]].append(edge)
+            sources[target["id"]].add(source["id"])
 
-    for source_id, targets in outgoing.items():
-        node = positions[source_id]
-        if node["kind"] != "decision" or len(set(targets)) < 2:
+    selected, forks = {}, set()
+    for source_id in sorted(outgoing, key=lambda key: (*center(positions[key]), key)):
+        choices = outgoing[source_id]
+        source = positions[source_id]
+        if len(choices) == 1:
+            selected[source_id] = choices[0]
             continue
-        lane = node["lane"]
-        lane_top, lane_height = lane_boxes[lane]
-        _, target_y = center(positions[targets[0]])
-        while column_counts[lane, node["column"]] == 1:
-            y = target_y - node["height"] / 2
-            if y < lane_top or y + node["height"] > lane_top + lane_height:
-                break
-            node["y"] = y
-            previous = incoming.get(node["id"], [])
-            if len(previous) != 1 or len(outgoing[previous[0]]) != 1:
-                break
-            node = positions[previous[0]]
+        targets = {edge["to"] for edge in choices}
+        if source["kind"] == "decision" and len(targets) > 1:
+            forks.add(source_id)
+            stacked = len(columns[source["lane"], source["column"]]) > 1
+            source_y = center(source)[1]
+            if len(choices) > 2:
+                rows = sorted(center(positions[edge["to"]])[1] for edge in choices)
+                source_y = (rows[(len(rows) - 1) // 2] + rows[len(rows) // 2]) / 2
+
+            def preference(edge: dict) -> tuple:
+                target = positions[edge["to"]]
+                use_row = stacked or len(choices) > 2
+                return (not edge.get("primary"), target["kind"] != "decision",
+                        abs(center(target)[1] - source_y) if use_row else 0, target["id"] if use_row else "")
+
+            selected[source_id] = min(choices, key=preference)
+            main = positions[selected[source_id]["to"]]
+            column = columns[main["lane"], main["column"]]
+            if (len(targets) > 2 and targets == {node["id"] for node in column}
+                    and all(sources[key] == {source_id} for key in targets)
+                    and main in (column[0], column[-1])):
+                # Give an exclusive fan-out space on either side of the main row.
+                y = column[0]["y"]
+                column.remove(main)
+                column.insert(len(column) // 2, main)
+                for node in column:
+                    node["y"] = y
+                    y += node["height"] + gap
+
+    neighbors = {}
+    for nodes in columns.values():
+        for i, node in enumerate(nodes):
+            neighbors[node["id"]] = (list(reversed(nodes[:i])), nodes[i + 1:])
+
+    parents = defaultdict(list)
+    for edge in selected.values():
+        parents[edge["to"]].append(edge)
+    # A merge may be reached from multiple rows. Keep its approach to the router.
+    selected = {key: edge for key, edge in selected.items() if len(parents[edge["to"]]) == 1}
+    successors = {edge["to"] for edge in selected.values()}
+    aligned_edges, pinned = set(), set()
+    for first in sorted(selected.keys() - successors, key=lambda key: (*center(positions[key]), key)):
+        path = [first]
+        while path[-1] in selected:
+            path.append(selected[path[-1]]["to"])
+        if forks.isdisjoint(path[:-1]):
+            continue
+        lane_top, lane_height = lane_boxes[positions[first]["lane"]]
+        lower, upper = lane_top, lane_top + lane_height
+        for key in path:
+            node = positions[key]
+            above, below = neighbors[key]
+            half = node["height"] / 2
+            top_limit, bottom_limit = lane_top, lane_top + lane_height
+            above_room, below_room = 0.0, 0.0
+            for other in above:
+                if other["id"] in pinned:
+                    top_limit = other["y"] + other["height"] + gap
+                    break
+                above_room += other["height"] + gap
+            for other in below:
+                if other["id"] in pinned:
+                    bottom_limit = other["y"] - gap
+                    break
+                below_room += other["height"] + gap
+            lower = max(lower, top_limit + above_room + half)
+            upper = min(upper, bottom_limit - below_room - half)
+        if lower <= upper:
+            row = min(max(center(positions[path[-1]])[1], lower), upper)
+            for key in path:
+                node = positions[key]
+                node["y"] = row - node["height"] / 2
+                above, below = neighbors[key]
+                top, bottom = node["y"], node["y"] + node["height"]
+                for other in above:
+                    if other["id"] in pinned:
+                        break
+                    other["y"] = min(other["y"], top - gap - other["height"])
+                    top = other["y"]
+                for other in below:
+                    if other["id"] in pinned:
+                        break
+                    other["y"] = max(other["y"], bottom + gap)
+                    bottom = other["y"] + other["height"]
+            pinned.update(path)
+            aligned_edges.update(id(selected[key]) for key in path[:-1])
+    return aligned_edges
 
 
 def prepare_sequence(spec: dict) -> tuple[dict, list[str]]:
@@ -354,6 +444,9 @@ def center(box: dict) -> tuple[float, float]:
 
 
 PORT_SIDES = ("top", "right", "bottom", "left")
+PORT_NORMALS = {"top": (0, -1), "right": (1, 0), "bottom": (0, 1), "left": (-1, 0)}
+DECISION_PORT_CLEARANCE = 12
+DECISION_CLEARANCE = 8
 Point = tuple[float, float]
 Segment = tuple[Point, Point]
 Box = tuple[float, float, float, float]
@@ -446,7 +539,16 @@ def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
             side = port_side_of(target, (float(points[-1][0]), float(points[-1][1])))
             if side:
                 used.setdefault(edge["to"], {}).setdefault(side, set()).add("in")
-    for edge in edges:
+
+    def priority(edge: dict) -> tuple:
+        if id(edge) in layout.get("aligned_edges", ()):
+            return 0, 0
+        source, target = positions.get(edge.get("from")), positions.get(edge.get("to"))
+        if source and target and source["kind"] == "decision":
+            return 1, abs(center(target)[1] - center(source)[1])
+        return 2, 0
+
+    for edge in sorted(edges, key=priority):
         if edge.get("route"):
             continue
         source = positions.get(edge.get("from"))
@@ -564,9 +666,8 @@ def outside_port(node: dict, point: Point) -> Point:
     """Provide space for a turn in front of a port on a decision route."""
     side = port_side_of(node, point)
     x, y = point
-    offsets = {"top": (0, -32), "right": (32, 0), "bottom": (0, 32), "left": (-32, 0)}
-    dx, dy = offsets.get(side, (0, 0))
-    return x + dx, y + dy
+    dx, dy = PORT_NORMALS.get(side, (0, 0))
+    return x + 32 * dx, y + 32 * dy
 
 
 def route_detours(layout: dict, start: Point, end: Point) -> list[list[Point]]:
@@ -593,6 +694,8 @@ def auto_route(layout: dict, edge: dict, start: Point, end: Point, occupied: lis
             candidates.append(simplify_route([start, corner, end]))
         departure, approach = outside_port(a, start), outside_port(b, end)
         if all(0 <= x <= layout["width"] and 0 <= y <= layout["height"] for x, y in (departure, approach)):
+            for corner in ((departure[0], approach[1]), (approach[0], departure[1])):
+                candidates.append(simplify_route([start, departure, corner, approach, end]))
             candidates.extend(simplify_route([start, *path, end])
                               for path in route_detours(layout, departure, approach))
     return min((points for points in candidates if len(points) >= 2),
@@ -648,16 +751,38 @@ def routes_overlap(layout: dict, edge: dict, points: list[Point], other: dict, o
                if i != j or i >= prefix)
 
 
+def decision_branches_too_close(layout: dict, edge: dict, points: list[Point],
+                                other: dict, other_points: list[Point]) -> bool:
+    if edge["from"] != other["from"] or layout["positions"][edge["from"]]["kind"] != "decision":
+        return False
+    for (p, q) in edge_segments(points):
+        for (r, s) in edge_segments(other_points):
+            for axis in (0, 1):
+                cross_axis = 1 - axis
+                offset = abs(p[cross_axis] - r[cross_axis])
+                if not 0.5 <= offset < DECISION_CLEARANCE:
+                    continue
+                if abs(p[cross_axis] - q[cross_axis]) >= 0.5 or abs(r[cross_axis] - s[cross_axis]) >= 0.5:
+                    continue
+                overlap = min(max(p[axis], q[axis]), max(r[axis], s[axis])) - max(min(p[axis], q[axis]), min(r[axis], s[axis]))
+                if overlap >= DECISION_PORT_CLEARANCE:
+                    return True
+    return False
+
+
 def occupied_route_score(layout: dict, edge: dict, points: list[Point],
-                         occupied: list[tuple[dict, list[Point]]]) -> tuple[int, bool, int, bool, int, float]:
+                         occupied: list[tuple[dict, list[Point]]]) -> tuple[int, int, int, bool, int, float]:
     score, collisions = route_score(layout, edge, points)
     p, q = points[-2:]
-    along_border = runs_along_border(layout["positions"][edge["to"]], p, q)
+    port_issues = sum(1 for _ in decision_port_issues(layout, edge, points))
+    port_issues += int(runs_along_border(layout["positions"][edge["to"]], p, q))
     short = math.dist(p, q) < 12 or has_short_approach_dogleg(points)
-    overlap = sum(routes_overlap(layout, edge, points, other, path) for other, path in occupied)
+    overlap = sum(routes_overlap(layout, edge, points, other, path)
+                  or decision_branches_too_close(layout, edge, points, other, path)
+                  for other, path in occupied)
     crossings = sum(segments_cross(a, b) for a in edge_segments(points)
                     for _, path in occupied for b in edge_segments(path))
-    return collisions, along_border, overlap, short, crossings, score
+    return collisions, port_issues, overlap, short, crossings, score
 
 
 def segments_cross(first: Segment, second: Segment) -> bool:
@@ -745,7 +870,7 @@ def automatic_routes(layout: dict) -> dict[int, list[Point]]:
     occupied = [(edge, [tuple(map(float, point)) for point in edge["route"]]) for edge in edges if edge.get("route")]
     endpoints = automatic_endpoints(layout, ports, groups, occupied)
     routes = {}
-    for edge in edges:
+    for edge in sorted(edges, key=lambda edge: id(edge) not in layout.get("aligned_edges", ())):
         if id(edge) not in endpoints or id(edge) in routes:
             continue
         group = groups.get(id(edge))
@@ -847,6 +972,28 @@ def segment_hits_node(p: Point, q: Point, node: dict, *, inset: float) -> bool:
     inner_limit = 1 - inset * math.hypot(1 / half_width, 1 / half_height)
     return any(abs(p[0] + t * dx - cx) / half_width + abs(p[1] + t * dy - cy) / half_height < inner_limit
                for t in samples)
+
+
+def decision_port_issues(layout: dict, edge: dict, points: list[Point]):
+    """Apply the same tip direction and clearance rules to routing and validation."""
+    if len(points) < 2:
+        return
+    for end, sign in (("from", 1), ("to", -1)):
+        node = layout["positions"][edge[end]]
+        if node["kind"] != "decision":
+            continue
+        path = points[::sign]
+        tip, neighbor = path[:2]
+        side = port_side_of(node, tip)
+        if side is None:
+            continue
+        nx, ny = PORT_NORMALS[side]
+        dx, dy = neighbor[0] - tip[0], neighbor[1] - tip[1]
+        if dx * nx + dy * ny < DECISION_PORT_CLEARANCE - 0.05 or abs(dx * ny - dy * nx) >= 0.5:
+            yield "decision-port-direction", edge[end]
+        if any(segment_hits_node(p, q, node, inset=-DECISION_CLEARANCE)
+               for p, q in zip(path[1:], path[2:])):
+            yield "decision-port-clearance", edge[end]
 
 
 def on_border(box: dict, point: tuple[float, float]) -> bool:
@@ -1053,11 +1200,15 @@ def check(layout: dict) -> list[str]:
         for other, other_points in paths[:index]:
             if routes_overlap(layout, edge, points, other, other_points):
                 report(f"edge-overlap: {other['from']} -> {other['to']} / {edge['from']} -> {edge['to']}", visual=True)
+            if decision_branches_too_close(layout, edge, points, other, other_points):
+                report(f"decision-branches-too-close: {edge['from']} -> {other['to']} / {edge['to']}", visual=True)
         source, target = positions[edge["from"]], positions[edge["to"]]
         if len(points) < 2 or not on_border(source, points[0]):
             report(f"arrow-off-border: {edge.get('from')} start")
         if len(points) < 2 or not on_border(target, points[-1]):
             report(f"arrow-off-border: {edge.get('to')} end")
+        for issue, node_id in decision_port_issues(layout, edge, points):
+            report(f"{issue}: {edge['from']} -> {edge['to']} near {node_id}", visual=True)
         if len(points) >= 2:
             p, q = points[-2], points[-1]
             approach = math.hypot(q[0] - p[0], q[1] - p[1])

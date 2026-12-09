@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from random import Random
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -236,6 +237,85 @@ def clipping_decision_edge_is_reported(work: Path) -> None:
             raise SystemExit(f"expected a clipping diagnostic for the diamond, got {result.stdout!r}")
 
 
+def chained_decisions_keep_their_primary_row(work: Path) -> None:
+    """Stacked decisions and varying outcome sizes leave room for perpendicular routes."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "decision-chain.json"
+    output = spec.with_suffix(".html")
+    nodes = [
+        ("verify", 0, "decision"), ("a_stop", 1, "state"), ("b_active", 1, "decision"),
+        ("a_review", 2, "process"), ("b_deadline", 2, "decision"),
+        ("a_extend", 3, "state"), ("b_keep", 3, "state"),
+    ]
+    main = {("verify", "b_active"), ("b_active", "b_deadline"), ("b_deadline", "b_keep")}
+    edges = [
+        ("verify", "a_stop", "Stop"), ("verify", "b_active", "Continue"),
+        ("b_active", "a_review", "Review"), ("b_active", "b_deadline", "Proceed"),
+        ("b_deadline", "a_extend", "Extend"), ("b_deadline", "b_keep", "Keep"),
+    ]
+    rng = Random(41)
+    for case in range(24):
+        fixture_nodes, fixture_edges = nodes[:], edges[:]
+        primary = main
+        mode = case % 4
+        if mode in (1, 3):
+            fixture_nodes.append(("c_escalate", 3, "state"))
+            fixture_edges.append(("b_deadline", "c_escalate", "Escalate"))
+        if mode == 1:
+            fixture_nodes.extend((("aa_hold", 1, "state"), ("aa_pause", 2, "state")))
+            fixture_edges.extend((("verify", "aa_hold", "Hold"), ("b_active", "aa_pause", "Pause")))
+        if mode == 2:
+            primary = {("verify", "a_stop"), ("b_active", "b_deadline"), ("b_deadline", "b_keep")}
+        rng.shuffle(fixture_nodes)
+        rng.shuffle(fixture_edges)
+        fixture = {
+            "type": "process",
+            "nodes": [{"id": key, "column": column, "kind": kind,
+                       "width": rng.randrange(150, 250), "height": rng.randrange(78, 125)}
+                      for key, column, kind in fixture_nodes],
+            "edges": [{"from": source, "to": target, "label": label,
+                       **({"primary": True} if mode == 2 and (source, target) == ("verify", "a_stop") else {})}
+                      for source, target, label in fixture_edges],
+        }
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+        markup = output.read_text(encoding="utf-8")
+        diagram = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+        paths = [element.attrib["d"].split() for element in diagram.findall("./path[@class='edge']")]
+        primary_paths = [path for (source, target, _), path in zip(fixture_edges, paths)
+                         if (source, target) in primary]
+        if any(path[3::2] != ["H"] for path in primary_paths) or (mode != 2 and len({p[2] for p in primary_paths}) != 1):
+            raise SystemExit(f"case {case} must keep the main path straight: {primary_paths}")
+
+
+def tangent_decision_routes_are_reported(work: Path) -> None:
+    """An edge can touch the right tip's outline without crossing its centerline."""
+    spec = work / "tangent-decision.json"
+    fixture = {
+        "type": "process",
+        "nodes": [
+            {"id": "check", "kind": "decision", "x": 200, "y": 130, "width": 206, "height": 84},
+            {"id": "upper", "x": 485, "y": 82, "height": 36},
+            {"id": "lower", "x": 485, "y": 139},
+        ],
+        "edges": [
+            {"from": "check", "to": "upper", "label": "Upper", "route": [[406, 172], [457, 172], [457, 100], [485, 100]]},
+            {"from": "check", "to": "lower", "label": "Lower"},
+        ],
+    }
+    bottom, corner, end = [303, 214], [394, 178], [485, 178]
+    for tangent, departure in ((True, [[394, 214]]), (False, [[303, 230], [394, 230]])):
+        fixture["edges"][1]["route"] = [bottom, *departure, corner, end]
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        result = subprocess.run([PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "--check"],
+                                text=True, capture_output=True)
+        if (result.returncode != 1 or "decision-port-clearance:" not in result.stdout
+                or "decision-branches-too-close:" not in result.stdout
+                or ("decision-port-direction:" in result.stdout) != tangent):
+            raise SystemExit(f"expected diagnostics for a tight decision route, got {result.stdout!r}")
+
+
 def shared_port_is_avoided(work: Path) -> None:
     """An out-edge must not leave from the port another edge enters, or the heads overlap."""
     import re
@@ -378,6 +458,8 @@ def main() -> int:
         clipping_edge_is_reported(work)
         decision_outcomes_use_separate_tips(work)
         clipping_decision_edge_is_reported(work)
+        chained_decisions_keep_their_primary_row(work)
+        tangent_decision_routes_are_reported(work)
         shared_port_is_avoided(work)
         outgoing_branches_share_a_fork(work)
         mixed_connector_layout(work)

@@ -7,9 +7,10 @@ The renderer uses semantic columns and optional lanes. Keep the data model stabl
 - Put nodes in the lane that owns the action. A system receiving a request belongs in its own lane when that boundary matters.
 - Keep labels short enough to scan. Move rationale, source citations, and uncertainty to `meta`, `tag`, or a note outside the main path.
 - Use a decision only when the outgoing alternatives matter. Label every outgoing decision edge.
-- In an automatic layout, a decision alone in its column can align with its first forward outcome when multiple outcomes go to the next column in the same lane. Put the main outcome first in the spec. A lead-in through single-node columns can align to the same row.
+- Automatic layouts align a path through decisions in adjacent columns of the same lane when the nodes can share a row. Mark the main outcome with `"primary": true` when the business path is known. Otherwise, continuing decisions take precedence. Stacked decisions favor the nearest outcome, and a fork with three or more outcomes favors a middle row. An isolated binary decision uses edge order to break ties.
 - Use an explicit `route` only for a deliberate exception or a legacy reconstruction. New diagrams should rely on automatic routing.
 - Distinct incoming edges use separate points on the target border. Independent outgoing edges use separate points on the source border. Decision outcomes use distinct diamond tips while free tips remain.
+- Enter and leave a diamond tip along its outward axis. Leave at least 12 SVG units before turning and keep later segments clear of the diamond and the other outcomes.
 - Solid edges with the same meaning, style, and label can share an initial trunk when they leave the same port for nodes in the same column and lane. The renderer checks for a clear common turn. Place branch labels along the individual branches and check that the fork reads clearly at the target viewport.
 - Where the facing sides share a clear path, align their ports and enter the target perpendicularly on one line. Keep decision ports at the diamond's tips. For an obstructed path, give the last turn enough room to read clearly.
 - If a diagram has too many crossings or more than one dominant direction, split it into focused views.
