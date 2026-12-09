@@ -177,6 +177,65 @@ def clipping_edge_is_reported(work: Path) -> None:
         raise SystemExit(f"a route through an endpoint box should be reported, got {result.stdout!r}")
 
 
+def decision_outcomes_use_separate_tips(work: Path) -> None:
+    """The first forward outcome stays on the main row and the other uses its own tip."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "decision-outcomes.json"
+    output = spec.with_suffix(".html")
+    fixture = {
+        "type": "process",
+        "nodes": [
+            {"id": "input", "column": 0, "width": 214},
+            {"id": "check", "column": 1, "kind": "decision", "width": 218, "height": 108},
+            {"id": "record", "column": 2, "kind": "state", "width": 216},
+            {"id": "review", "column": 2, "width": 216},
+        ],
+        "edges": [
+            {"from": "input", "to": "check"},
+            {"from": "check", "to": "record", "label": "Missing items"},
+            {"from": "check", "to": "review", "label": "Complete"},
+        ],
+    }
+    for main_is_lower in (False, True):
+        if main_is_lower:
+            fixture["edges"][1:] = reversed(fixture["edges"][1:])
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+        markup = output.read_text(encoding="utf-8")
+        diagram = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+        diamond = diagram.find("./polygon[@class='node decision']")
+        top, right, bottom, left = [point.split(",") for point in diamond.attrib["points"].split()]
+        incoming, main, branch = [element.attrib["d"].split() for element in diagram.findall("./path[@class='edge']")]
+        if incoming[3:] != ["H", left[0]] or incoming[2] != left[1] or main[1:4] != [*right, "H"] or len(main) != 5:
+            raise SystemExit(f"decision and its main flow should align: {incoming}, {main}")
+        branch_tip = top if main_is_lower else bottom
+        if branch[3::2] != ["V", "H"] or branch[1:3] != branch_tip:
+            raise SystemExit(f"the secondary outcome should leave through a separate tip: {branch}")
+
+
+def clipping_decision_edge_is_reported(work: Path) -> None:
+    """An explicit route through either endpoint diamond fails validation."""
+    spec = work / "clipping-decision.json"
+    route = [[400, 250], [380, 250], [380, 352], [500, 352]]
+    fixture = {
+        "type": "process",
+        "lanes": [{"id": "main", "name": "Main", "height": 360}],
+        "nodes": [
+            {"id": "check", "kind": "decision", "x": 200, "y": 200, "width": 200, "height": 100},
+            {"id": "review", "x": 500, "y": 313},
+        ],
+        "edges": [],
+    }
+    for source, target, path in (("check", "review", route), ("review", "check", route[::-1])):
+        fixture["edges"] = [{"from": source, "to": target, "route": path, "label": "Review"}]
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        result = subprocess.run([PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "--check"],
+                                text=True, capture_output=True)
+        if result.returncode != 1 or f"edge-through-node: {source} -> {target} clips check" not in result.stdout:
+            raise SystemExit(f"expected a clipping diagnostic for the diamond, got {result.stdout!r}")
+
+
 def shared_port_is_avoided(work: Path) -> None:
     """An out-edge must not leave from the port another edge enters, or the heads overlap."""
     import re
@@ -317,6 +376,8 @@ def main() -> int:
         unnamed_lane(work)
         upward_edge_clears_boxes(work)
         clipping_edge_is_reported(work)
+        decision_outcomes_use_separate_tips(work)
+        clipping_decision_edge_is_reported(work)
         shared_port_is_avoided(work)
         outgoing_branches_share_a_fork(work)
         mixed_connector_layout(work)

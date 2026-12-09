@@ -13,6 +13,7 @@ import json
 import math
 import os
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 
 PALETTE = {
@@ -151,7 +152,8 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
         lane = node.get("lane")
         if lanes and lane and lane not in lane_index:
             errors.append(f"node {node.get('id')} references unknown lane {lane}")
-    for edge in spec.get("edges", []):
+    edges = spec.get("edges", [])
+    for edge in edges:
         if edge.get("from") not in by_id or edge.get("to") not in by_id:
             errors.append(f"edge {edge.get('from')} -> {edge.get('to')} references unknown node")
 
@@ -235,11 +237,44 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
                 if not fixed:
                     node["x"], node["y"] = col_x[col], y
                 y += node["height"] + node_gap
+    positioned_edges = any(edge.get("route") or edge.get("label_at") for edge in edges)
+    if not fixed and not legacy_auto and not positioned_edges:
+        align_decision_paths(prepared, edges, lane_boxes)
     layout = {"width": width, "height": height, "positions": prepared, "lanes": lane_specs,
               "lane_boxes": lane_boxes, "lane_index": lane_index, "col_x": col_x,
               "col_widths": col_widths, "top": top, "lane_gap": lane_gap,
               "fixed": fixed, "spec": spec}
     return layout, errors
+
+
+def align_decision_paths(positions: dict, edges: list[dict], lane_boxes: dict) -> None:
+    """Align a decision and its single-node lead-in to the first forward branch."""
+    column_counts = Counter((node["lane"], node["column"]) for node in positions.values())
+    outgoing, incoming = defaultdict(list), defaultdict(list)
+    for edge in edges:
+        source, target = positions.get(edge.get("from")), positions.get(edge.get("to"))
+        if source is None or target is None or edge.get("kind", "flow") != "flow" or edge.get("dash") or edge.get("ext"):
+            continue
+        if source["lane"] == target["lane"] != "ext" and target["column"] == source["column"] + 1:
+            outgoing[source["id"]].append(target["id"])
+            incoming[target["id"]].append(source["id"])
+
+    for source_id, targets in outgoing.items():
+        node = positions[source_id]
+        if node["kind"] != "decision" or len(set(targets)) < 2:
+            continue
+        lane = node["lane"]
+        lane_top, lane_height = lane_boxes[lane]
+        _, target_y = center(positions[targets[0]])
+        while column_counts[lane, node["column"]] == 1:
+            y = target_y - node["height"] / 2
+            if y < lane_top or y + node["height"] > lane_top + lane_height:
+                break
+            node["y"] = y
+            previous = incoming.get(node["id"], [])
+            if len(previous) != 1 or len(outgoing[previous[0]]) != 1:
+                break
+            node = positions[previous[0]]
 
 
 def prepare_sequence(spec: dict) -> tuple[dict, list[str]]:
@@ -373,12 +408,13 @@ def port_side_of(box: dict, point: tuple[float, float]) -> str | None:
 def pick_port(box: dict, target: tuple[float, float], used: dict[str, set[str]], direction: str) -> str:
     """Prefer the port that faces the target, but keep in-edges and out-edges apart.
 
-    Several arrows may meet at one port (a fan-in reads fine); what does not read is an
-    arrow leaving from the exact point another arrow enters, because the two first
-    segments overlap and the later line looks like it starts in mid-air.
+    Prefer separate tips for decision outcomes while free tips remain.
     """
     opposite = "out" if direction == "in" else "in"
-    for side, _ in anchor_candidates(box, target):
+    candidates = anchor_candidates(box, target)
+    if box["kind"] == "decision" and direction == "out":
+        candidates.sort(key=lambda candidate: bool(used.get(candidate[0])))
+    for side, _ in candidates:
         if opposite not in used.setdefault(side, set()):
             used[side].add(direction)
             return side
@@ -492,10 +528,9 @@ def route_score(layout: dict, edge: dict, points: list[Point]) -> tuple[float, i
     collisions = 0
     for node_id in {edge.get("from"), edge.get("to")}:
         node = positions.get(node_id)
-        if not node or node.get("kind") == "decision":
+        if not node:
             continue
-        inner = (node["x"] + 3, node["y"] + 3, node["x"] + node["width"] - 3, node["y"] + node["height"] - 3)
-        if any(segment_hits_box(p, q, inner) for p, q in zip(points, points[1:])):
+        if any(segment_hits_node(p, q, node, inset=3) for p, q in zip(points, points[1:])):
             collisions += 1
     for node_id, node in positions.items():
         if node_id in {edge.get("from"), edge.get("to")}:
@@ -515,13 +550,7 @@ def straight_clear(a: dict, b: dict, start: tuple[float, float], end: tuple[floa
     """True when a single orthogonal segment connects the two borders without entering a box."""
     if abs(start[0] - end[0]) > 0.5 and abs(start[1] - end[1]) > 0.5:
         return False
-    for box in (a, b):
-        if box.get("kind") == "decision":
-            continue
-        inner = (box["x"] + 2, box["y"] + 2, box["x"] + box["width"] - 2, box["y"] + box["height"] - 2)
-        if segment_hits_box(start, end, inner):
-            return False
-    return True
+    return not any(segment_hits_node(start, end, node, inset=2) for node in (a, b))
 
 
 def x_route_channels(layout: dict, start_x: float, end_x: float) -> list[float]:
@@ -531,22 +560,41 @@ def x_route_channels(layout: dict, start_x: float, end_x: float) -> list[float]:
     return sorted(x for x in channels if 12 <= x <= layout["width"] - 12)
 
 
-def auto_route(layout: dict, edge: dict, start: Point, end: Point, occupied: list[tuple[dict, list[Point]]]) -> list[Point]:
-    a, b = layout["positions"][edge["from"]], layout["positions"][edge["to"]]
-    positions = layout["positions"]
-    height = layout["height"]
+def outside_port(node: dict, point: Point) -> Point:
+    """Provide space for a turn in front of a port on a decision route."""
+    side = port_side_of(node, point)
+    x, y = point
+    offsets = {"top": (0, -32), "right": (32, 0), "bottom": (0, 32), "left": (-32, 0)}
+    dx, dy = offsets.get(side, (0, 0))
+    return x + dx, y + dy
+
+
+def route_detours(layout: dict, start: Point, end: Point) -> list[list[Point]]:
     # The endpoint coordinates themselves are not channels: a channel that equals
     # start or end collapses the detour into a straight line through the endpoint box.
     y_channels = {(start[1] + end[1]) / 2, start[1] - 18, start[1] + 18, end[1] - 18, end[1] + 18}
-    for node in positions.values():
+    for node in layout["positions"].values():
         y_channels.update((node["y"] - 18, node["y"] + node["height"] + 18))
+    return [
+        [start, (channel, start[1]), (channel, end[1]), end]
+        for channel in x_route_channels(layout, start[0], end[0])
+    ] + [
+        [start, (start[0], channel), (end[0], channel), end]
+        for channel in sorted(y_channels) if 12 <= channel <= layout["height"] - 12
+    ]
+
+
+def auto_route(layout: dict, edge: dict, start: Point, end: Point, occupied: list[tuple[dict, list[Point]]]) -> list[Point]:
+    a, b = layout["positions"][edge["from"]], layout["positions"][edge["to"]]
     candidates = [[start, end]] if straight_clear(a, b, start, end) else []
-    # A channel outside the node columns is safer than a diagonal or a route through a box.
-    for channel in x_route_channels(layout, start[0], end[0]):
-        candidates.append(simplify_route([start, (channel, start[1]), (channel, end[1]), end]))
-    for channel in sorted(y_channels):
-        if 12 <= channel <= height - 12:
-            candidates.append(simplify_route([start, (start[0], channel), (end[0], channel), end]))
+    candidates.extend(simplify_route(path) for path in route_detours(layout, start, end))
+    if a["kind"] == "decision" or b["kind"] == "decision":
+        for corner in ((start[0], end[1]), (end[0], start[1])):
+            candidates.append(simplify_route([start, corner, end]))
+        departure, approach = outside_port(a, start), outside_port(b, end)
+        if all(0 <= x <= layout["width"] and 0 <= y <= layout["height"] for x, y in (departure, approach)):
+            candidates.extend(simplify_route([start, *path, end])
+                              for path in route_detours(layout, departure, approach))
     return min((points for points in candidates if len(points) >= 2),
                key=lambda points: occupied_route_score(layout, edge, points, occupied),
                default=[start, end])
@@ -745,6 +793,8 @@ def route(layout: dict, edge: dict) -> list[tuple[float, float]]:
         start, end = port_points(a)[sides[0]], port_points(b)[sides[1]]
     else:
         start, end = anchor(a, bc), anchor(b, ac)
+    if a["kind"] == "decision" or b["kind"] == "decision":
+        return auto_route(layout, edge, start, end, [])
     if straight_clear(a, b, start, end):
         return [start, end]
     start_side, end_side = sides if sides else (anchor_side(a, bc), anchor_side(b, ac))
@@ -777,6 +827,26 @@ def segment_hits_box(p: tuple[float, float], q: tuple[float, float], box: tuple[
     if abs(ax - bx) < 0.5:
         return x0 < ax < x1 and min(ay, by) < y1 and max(ay, by) > y0
     return False
+
+
+def segment_hits_node(p: Point, q: Point, node: dict, *, inset: float) -> bool:
+    if node["kind"] != "decision":
+        return segment_hits_box(p, q, expanded_box(node, -inset))
+    cx, cy = center(node)
+    # Normalized distance to the diamond's center is piecewise linear along the
+    # segment, with turns only where it crosses the center's horizontal or vertical axis.
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    samples = [0.0, 1.0]
+    for origin, delta, middle in ((p[0], dx, cx), (p[1], dy, cy)):
+        if delta:
+            fraction = (middle - origin) / delta
+            if 0 < fraction < 1:
+                samples.append(fraction)
+    half_width, half_height = node["width"] / 2, node["height"] / 2
+    # Express the same pixel inset as for rectangles in the diamond's normalized coordinates.
+    inner_limit = 1 - inset * math.hypot(1 / half_width, 1 / half_height)
+    return any(abs(p[0] + t * dx - cx) / half_width + abs(p[1] + t * dy - cy) / half_height < inner_limit
+               for t in samples)
 
 
 def on_border(box: dict, point: tuple[float, float]) -> bool:
@@ -1000,10 +1070,7 @@ def check(layout: dict) -> list[str]:
                 report(f"arrow-runs-along-target-border: {edge['from']} -> {edge['to']}", visual=True)
         for endpoint in (edge["from"], edge["to"]):
             node = positions[endpoint]
-            if node.get("kind") == "decision":
-                continue
-            inner = (node["x"] + 2, node["y"] + 2, node["x"] + node["width"] - 2, node["y"] + node["height"] - 2)
-            if any(segment_hits_box(p, q, inner) for p, q in zip(points, points[1:])):
+            if any(segment_hits_node(p, q, node, inset=2) for p, q in zip(points, points[1:])):
                 report(f"edge-through-node: {edge['from']} -> {edge['to']} clips {endpoint}")
         for node_id, node in positions.items():
             if node_id in (edge["from"], edge["to"]):
