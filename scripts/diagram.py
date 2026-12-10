@@ -817,10 +817,56 @@ def branch_groups(layout: dict, ports: dict[int, tuple[str, str]]) -> dict[int, 
             if len(group) > 1 and len({edge["to"] for edge in group}) == len(group) for edge in group}
 
 
+def align_incoming_ports(layout: dict, ports: dict, endpoints: dict, edges: list[dict]) -> None:
+    """Keep straight arrivals at their source coordinate where the border has room."""
+    positions = layout["positions"]
+    target = positions[edges[0]["to"]]
+    side = ports[id(edges[0])][1]
+    axis = int(side in ("left", "right"))
+    x, y = port_points(target)[side]
+    midpoint = (x, y)[axis]
+    nx, ny = PORT_NORMALS[side]
+    span = (target["height"] if axis else target["width"]) - 28
+    lower, upper = midpoint - span / 2, midpoint + span / 2
+    nominal = [endpoints[id(edge)][1][axis] for edge in edges]
+    gap = nominal[1] - nominal[0]
+    desired = [endpoints[id(edge)][0][axis] for edge in edges]
+    assigned = {}
+
+    def limits(index: int) -> tuple[float, float]:
+        low = max([lower + index * gap]
+                  + [slot + (index - i) * gap for i, slot in assigned.items() if i < index])
+        high = min([upper - (len(edges) - 1 - index) * gap]
+                   + [slot - (i - index) * gap for i, slot in assigned.items() if i > index])
+        return low, high
+
+    def point_at(slot: float) -> Point:
+        return (x, slot) if axis else (slot, y)
+
+    # Preserve existing straight arrivals first, then try the smallest changes.
+    for index in sorted(range(len(edges)), key=lambda i: abs(desired[i] - nominal[i])):
+        edge, slot = edges[index], desired[index]
+        start_side, _ = ports[id(edge)]
+        low, high = limits(index)
+        if PORT_NORMALS[start_side] != (-nx, -ny) or not low <= slot <= high:
+            continue
+        start, end = endpoints[id(edge)][0], point_at(slot)
+        if straight_clear(positions[edge["from"]], target, start, end) and route_score(layout, edge, [start, end])[1] == 0:
+            assigned[index] = slot
+
+    if assigned:
+        for index, edge in enumerate(edges):
+            if index not in assigned:
+                low, high = limits(index)
+                assigned[index] = min(max(nominal[index], low), high)
+            endpoints[id(edge)][1] = point_at(assigned[index])
+
+
 def automatic_endpoints(layout: dict, ports: dict, branches: dict, explicit: list) -> dict[int, list[Point]]:
     positions = layout["positions"]
     edges = layout["spec"]["edges"]
     claims, reserved, endpoints = {}, {}, {}
+    incoming = []
     for edge, path in explicit:
         for key, point in zip(("from", "to"), (path[0], path[-1])):
             side = port_side_of(positions[edge[key]], point)
@@ -860,6 +906,10 @@ def automatic_endpoints(layout: dict, ports: dict, branches: dict, explicit: lis
                 point = (midpoint[0], value) if axis else (value, midpoint[1])
             for edge, end in group:
                 endpoints[id(edge)][end] = point
+        if node["kind"] != "decision" and count > 1 and span and not taken and all(group[0][1] for group in ordered):
+            incoming.append([group[0][0] for group in ordered])
+    for incoming_edges in incoming:
+        align_incoming_ports(layout, ports, endpoints, incoming_edges)
     return endpoints
 
 

@@ -11,6 +11,7 @@ The renderer uses semantic columns and optional lanes. Keep the data model stabl
 - After reserving the main rows, align independent one-to-one chains in adjacent columns of the same lane wherever there is room. Give each parallel continuation its own row where possible.
 - Use an explicit `route` only for a deliberate exception or a legacy reconstruction. New diagrams should rely on automatic routing.
 - Distinct incoming edges use separate points on the target border. Independent outgoing edges use separate points on the source border. Decision outcomes use distinct diamond tips while free tips remain.
+- When several connections enter the same side of a rectangle, keep an arrival on its source row or column wherever it has a clear run and the ports can stay separated.
 - Enter and leave a diamond tip along its outward axis. Leave at least 12 SVG units before turning and keep later segments clear of the diamond and the other outcomes.
 - Solid edges with the same meaning, style, and label can share an initial trunk when they leave the same port for nodes in the same column and lane. The renderer checks for a clear common turn. Place branch labels along the individual branches and check that the fork reads clearly at the target viewport.
 - Where the facing sides share a clear path, align their ports and enter the target perpendicularly on one line. Keep decision ports at the diamond's tips. For an obstructed path, give the last turn enough room to read clearly.

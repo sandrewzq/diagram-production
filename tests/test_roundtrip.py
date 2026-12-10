@@ -271,6 +271,39 @@ def parallel_forward_paths_align(work: Path) -> None:
         raise SystemExit(f"expected two straight paths on separate rows: {lookup}, {verify}")
 
 
+def converging_edges_keep_straight_arrivals(work: Path) -> None:
+    """Distinct ports at a merge can still line up with one or both source rows."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "straight-merge-arrivals.json"
+    output = spec.with_suffix(".html")
+    fixture = {
+        "type": "process",
+        "nodes": [
+            {"id": "a_prepare", "column": 0, "height": 92},
+            {"id": "b_review", "column": 0, "height": 92},
+            {"id": "c_pending", "column": 0, "height": 76},
+            {"id": "outcome", "column": 1, "kind": "state", "height": 111},
+        ],
+        "edges": [
+            {"from": "a_prepare", "to": "outcome"},
+            {"from": "b_review", "to": "outcome"},
+        ],
+    }
+    for height, expected in ((111, (False, True)), (240, (True, True))):
+        fixture["nodes"][-1]["height"] = height
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+        markup = output.read_text(encoding="utf-8")
+        svg = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+        first, second = [edge.attrib["d"].split() for edge in svg.findall("./path[@class='edge']")]
+        if tuple(path[3::2] == ["H"] for path in (first, second)) != expected:
+            raise SystemExit(f"expected straight arrivals {expected} at height {height}: {first}, {second}")
+        first_y = float(first[2] if len(first) == 5 else first[-3])
+        if float(second[2]) - first_y < 22:
+            raise SystemExit(f"the two arrivals should still have separate ports: {first}, {second}")
+
+
 def chained_decisions_keep_their_primary_row(work: Path) -> None:
     """Stacked decisions and varying outcome sizes leave room for perpendicular routes."""
     import xml.etree.ElementTree as ET
@@ -520,6 +553,7 @@ def main() -> int:
         decision_outcomes_use_separate_tips(work)
         clipping_decision_edge_is_reported(work)
         parallel_forward_paths_align(work)
+        converging_edges_keep_straight_arrivals(work)
         chained_decisions_keep_their_primary_row(work)
         tangent_decision_routes_are_reported(work)
         shared_port_is_avoided(work)
