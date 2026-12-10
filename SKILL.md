@@ -41,7 +41,7 @@ For type selection and density decisions, read [references/diagram-types.md](ref
 3. Present the proposed lanes, nodes, and edges as a short text list before rendering when the user is still deciding the business meaning.
 4. Write or update the JSON spec. Use semantic IDs and columns; do not add pixel coordinates for a new diagram.
 5. Render with `scripts/diagram.py`.
-6. Run the same command with `--check`. Fix dangling edges, overlaps, lane overflow, connector crossings, decision branches, and text overflow before delivery. Review any quality warnings on legacy diagrams. `edge-overlap` marks routes that obscure each other and `label-over-edge` marks text that touches a connector.
+6. Run the same command with `--check`. Fix dangling edges, overlaps, lane overflow, connector crossings, decision branches, and text overflow before delivery. Review any quality warnings on legacy diagrams. Trace any `edge-crossing` through both connectors, and use the [layout rules](references/layout-rules.md) when adjusting rows or routing.
 7. Inspect the rendered HTML at the target viewport. Trace each branch from start to finish, including distinct relations that meet at the same node. Compare the rendered relationships with the source inventory after layout revisions. Keep any screenshots used for inspection outside the deliverable directory.
 8. Deliver the HTML with its editable JSON spec. Export a PNG when the user explicitly requests a screenshot or PNG.
 

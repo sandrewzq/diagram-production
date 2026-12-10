@@ -189,6 +189,7 @@ python3 scripts/check_update.py
 | --- | --- |
 | `node-overlap` | 两个节点框重叠 |
 | `edge-cross` | 连线穿过无关节点的框 |
+| `edge-crossing` | 两条连线在各自的线段内部交叉 |
 | `edge-too-close` | 连线离节点框不到 10 像素 |
 | `edge-through-node` | 连线穿过起点或终点节点内部，包括判断菱形 |
 | `decision-port-direction` | 连线沿菱形尖点侧向走，或离开尖点前预留的直段不足 |

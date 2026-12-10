@@ -246,7 +246,7 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
                 if not fixed:
                     node["x"], node["y"] = col_x[col], y
                 y += node["height"] + node_gap
-    aligned_edges = align_decision_paths(prepared, edges, lane_boxes, node_gap) if automatic_spacing else set()
+    aligned_edges = align_forward_paths(prepared, edges, lane_boxes, node_gap) if automatic_spacing else set()
     layout = {"width": width, "height": height, "positions": prepared, "lanes": lane_specs,
               "lane_boxes": lane_boxes, "lane_index": lane_index, "col_x": col_x,
               "col_widths": col_widths, "top": top, "lane_gap": lane_gap, "aligned_edges": aligned_edges,
@@ -254,8 +254,8 @@ def prepare(spec: dict) -> tuple[dict, list[str]]:
     return layout, errors
 
 
-def align_decision_paths(positions: dict, edges: list[dict], lane_boxes: dict, gap: float) -> set[int]:
-    """Find a common row for a decision path within the space between neighboring nodes."""
+def align_forward_paths(positions: dict, edges: list[dict], lane_boxes: dict, gap: float) -> set[int]:
+    """Fit main paths and independent one-to-one chains onto common rows."""
     columns = defaultdict(list)
     for node in positions.values():
         columns[node["lane"], node["column"]].append(node)
@@ -312,19 +312,19 @@ def align_decision_paths(positions: dict, edges: list[dict], lane_boxes: dict, g
         for i, node in enumerate(nodes):
             neighbors[node["id"]] = (list(reversed(nodes[:i])), nodes[i + 1:])
 
-    parents = defaultdict(list)
-    for edge in selected.values():
-        parents[edge["to"]].append(edge)
     # A merge may be reached from multiple rows. Keep its approach to the router.
-    selected = {key: edge for key, edge in selected.items() if len(parents[edge["to"]]) == 1}
+    selected = {key: edge for key, edge in selected.items() if len(sources[edge["to"]]) == 1}
     successors = {edge["to"] for edge in selected.values()}
-    aligned_edges, pinned = set(), set()
+    paths = []
     for first in sorted(selected.keys() - successors, key=lambda key: (*center(positions[key]), key)):
         path = [first]
         while path[-1] in selected:
             path.append(selected[path[-1]]["to"])
-        if forks.isdisjoint(path[:-1]):
-            continue
+        paths.append(path)
+
+    aligned_edges, pinned = set(), set()
+    for path in sorted(paths, key=lambda path: forks.isdisjoint(path[:-1])):
+        first = path[0]
         lane_top, lane_height = lane_boxes[positions[first]["lane"]]
         lower, upper = lane_top, lane_top + lane_height
         for key in path:
@@ -780,8 +780,7 @@ def occupied_route_score(layout: dict, edge: dict, points: list[Point],
     overlap = sum(routes_overlap(layout, edge, points, other, path)
                   or decision_branches_too_close(layout, edge, points, other, path)
                   for other, path in occupied)
-    crossings = sum(segments_cross(a, b) for a in edge_segments(points)
-                    for _, path in occupied for b in edge_segments(path))
+    crossings = sum(route_crossings(points, path) for _, path in occupied)
     return collisions, port_issues, overlap, short, crossings, score
 
 
@@ -793,6 +792,11 @@ def segments_cross(first: Segment, second: Segment) -> bool:
         ax, ay, bx, by, cx, cy, dx, dy = cx, cy, dx, dy, ax, ay, bx, by
     return (abs(ay - by) < 0.5 and abs(cx - dx) < 0.5
             and min(ax, bx) < cx < max(ax, bx) and min(cy, dy) < ay < max(cy, dy))
+
+
+def route_crossings(points: list[Point], other_points: list[Point]) -> int:
+    other_segments = edge_segments(other_points)
+    return sum(segments_cross(a, b) for a in edge_segments(points) for b in other_segments)
 
 
 def branch_groups(layout: dict, ports: dict[int, tuple[str, str]]) -> dict[int, list[dict]]:
@@ -1200,6 +1204,8 @@ def check(layout: dict) -> list[str]:
         for other, other_points in paths[:index]:
             if routes_overlap(layout, edge, points, other, other_points):
                 report(f"edge-overlap: {other['from']} -> {other['to']} / {edge['from']} -> {edge['to']}", visual=True)
+            if route_crossings(points, other_points):
+                report(f"edge-crossing: {other['from']} -> {other['to']} / {edge['from']} -> {edge['to']}", visual=True)
             if decision_branches_too_close(layout, edge, points, other, other_points):
                 report(f"decision-branches-too-close: {edge['from']} -> {other['to']} / {edge['to']}", visual=True)
         source, target = positions[edge["from"]], positions[edge["to"]]

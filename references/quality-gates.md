@@ -17,6 +17,6 @@ The `arrow-short-dogleg` check flags a sideways jog of up to 20 SVG units betwee
 
 At a diamond tip, `decision-port-direction` checks the direction and length of the connecting segment. `decision-port-clearance` checks the remaining segments for clearance from that diamond, and `decision-branches-too-close` checks parallel segments from the same decision. These checks fail new layouts and report warnings on legacy imports.
 
-Overlapping connector segments, labels on connectors, and colliding labels fail automatic layouts. For legacy imports, these checks report visual warnings while retaining the original coordinates.
+`edge-crossing` flags a connector passing through the interior of another connector's segment. Overlapping segments, connector crossings, labels on connectors, and colliding labels fail automatic layouts. For legacy imports, these checks report visual warnings while retaining the original coordinates.
 
 The bundled checker is intentionally conservative. A clean check is necessary but does not prove business semantics; review the source-grounded node and edge list as well. For a legacy diagram, use `extract_svg.py` followed by `verify_render.py` to catch structural drift.

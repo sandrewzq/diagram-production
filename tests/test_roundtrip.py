@@ -237,6 +237,40 @@ def clipping_decision_edge_is_reported(work: Path) -> None:
             raise SystemExit(f"expected a clipping diagnostic for the diamond, got {result.stdout!r}")
 
 
+def parallel_forward_paths_align(work: Path) -> None:
+    """A branch with a one-to-one follow-up shares a row even outside the main path."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "parallel-paths.json"
+    output = spec.with_suffix(".html")
+    fixture = {
+        "type": "process",
+        "nodes": [
+            {"id": "choose", "column": 0, "kind": "decision", "height": 96},
+            {"id": "a_lookup", "column": 1, "height": 90},
+            {"id": "b_verify", "column": 1, "height": 90},
+            {"id": "c_unknown", "column": 1, "height": 78},
+            {"id": "a_lookup_result", "column": 2, "height": 106},
+            {"id": "b_verify_result", "column": 2, "height": 106},
+        ],
+        "edges": [
+            {"from": "choose", "to": "a_lookup", "label": "Lookup"},
+            {"from": "choose", "to": "b_verify", "label": "Verify", "primary": True},
+            {"from": "choose", "to": "c_unknown", "label": "Unknown"},
+            {"from": "a_lookup", "to": "a_lookup_result"},
+            {"from": "b_verify", "to": "b_verify_result"},
+        ],
+    }
+    spec.write_text(json.dumps(fixture), encoding="utf-8")
+    run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+    markup = output.read_text(encoding="utf-8")
+    svg = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+    paths = [edge.attrib["d"].split() for edge in svg.findall("./path[@class='edge']")]
+    lookup, verify = paths[-2:]
+    if lookup[3::2] != ["H"] or verify[3::2] != ["H"] or float(lookup[2]) >= float(verify[2]):
+        raise SystemExit(f"expected two straight paths on separate rows: {lookup}, {verify}")
+
+
 def chained_decisions_keep_their_primary_row(work: Path) -> None:
     """Stacked decisions and varying outcome sizes leave room for perpendicular routes."""
     import xml.etree.ElementTree as ET
@@ -441,6 +475,33 @@ def connector_collisions_are_reported(work: Path) -> None:
             raise SystemExit(f"connector collision checks failed for legacy={legacy}: {result.stdout}")
 
 
+def connector_crossings_are_reported(work: Path) -> None:
+    """Independent orthogonal connectors must not pass through one another."""
+    spec = work / "connector-crossing.json"
+    fixture = {
+        "type": "process",
+        "lanes": [{"id": "fixed", "name": "Fixed geometry", "height": 400}],
+        "nodes": [
+            {"id": "left", "x": 94, "y": 200},
+            {"id": "right", "x": 700, "y": 200},
+            {"id": "top", "x": 425, "y": 120},
+            {"id": "bottom", "x": 425, "y": 360},
+        ],
+        "edges": [
+            {"from": "left", "to": "right", "route": [[284, 239], [700, 239]]},
+            {"from": "top", "to": "bottom", "route": [[520, 198], [520, 360]]},
+        ],
+    }
+    for legacy in (False, True):
+        fixture["_legacy_extracted"] = legacy
+        spec.write_text(json.dumps(fixture), encoding="utf-8")
+        result = subprocess.run([PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "--check"],
+                                text=True, capture_output=True)
+        prefix = "warning: " if legacy else "  - "
+        if result.returncode != (0 if legacy else 1) or prefix + "edge-crossing:" not in result.stdout:
+            raise SystemExit(f"expected a connector crossing diagnostic for legacy={legacy}: {result.stdout}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="diagram-roundtrip-") as directory:
         work = Path(directory)
@@ -458,12 +519,14 @@ def main() -> int:
         clipping_edge_is_reported(work)
         decision_outcomes_use_separate_tips(work)
         clipping_decision_edge_is_reported(work)
+        parallel_forward_paths_align(work)
         chained_decisions_keep_their_primary_row(work)
         tangent_decision_routes_are_reported(work)
         shared_port_is_avoided(work)
         outgoing_branches_share_a_fork(work)
         mixed_connector_layout(work)
         connector_collisions_are_reported(work)
+        connector_crossings_are_reported(work)
     print("roundtrip: PASS")
     return 0
 

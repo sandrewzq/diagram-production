@@ -8,6 +8,7 @@ The renderer uses semantic columns and optional lanes. Keep the data model stabl
 - Keep labels short enough to scan. Move rationale, source citations, and uncertainty to `meta`, `tag`, or a note outside the main path.
 - Use a decision only when the outgoing alternatives matter. Label every outgoing decision edge.
 - Automatic layouts align a path through decisions in adjacent columns of the same lane when the nodes can share a row. Mark the main outcome with `"primary": true` when the business path is known. Otherwise, continuing decisions take precedence. Stacked decisions favor the nearest outcome, and a fork with three or more outcomes favors a middle row. An isolated binary decision uses edge order to break ties.
+- After reserving the main rows, align independent one-to-one chains in adjacent columns of the same lane wherever there is room. Give each parallel continuation its own row where possible.
 - Use an explicit `route` only for a deliberate exception or a legacy reconstruction. New diagrams should rely on automatic routing.
 - Distinct incoming edges use separate points on the target border. Independent outgoing edges use separate points on the source border. Decision outcomes use distinct diamond tips while free tips remain.
 - Enter and leave a diamond tip along its outward axis. Leave at least 12 SVG units before turning and keep later segments clear of the diamond and the other outcomes.
