@@ -498,20 +498,35 @@ def port_side_of(box: dict, point: tuple[float, float]) -> str | None:
     return None
 
 
-def pick_port(box: dict, target: tuple[float, float], used: dict[str, set[str]], direction: str) -> str:
+def preferred_port_side(source: dict, target: dict, direction: str, automatic: bool) -> str | None:
+    """Keep cross-column connections on facing left/right sides in automatic layouts."""
+    if not automatic or source["kind"] == "decision" or target["kind"] == "decision":
+        return None
+    if source["column"] == target["column"]:
+        return None
+    forward = target["column"] > source["column"]
+    if direction == "out":
+        return "right" if forward else "left"
+    return "left" if forward else "right"
+
+
+def pick_port(box: dict, target: tuple[float, float], used: dict[str, set[str]], direction: str,
+              preferred: str | None = None) -> str:
     """Prefer the port that faces the target, but keep in-edges and out-edges apart.
 
     Prefer separate tips for decision outcomes while free tips remain.
     """
     opposite = "out" if direction == "in" else "in"
     candidates = anchor_candidates(box, target)
+    if preferred:
+        candidates = [c for c in candidates if c[0] == preferred] + [c for c in candidates if c[0] != preferred]
     if box["kind"] == "decision" and direction == "out":
         candidates.sort(key=lambda candidate: bool(used.get(candidate[0])))
     for side, _ in candidates:
         if opposite not in used.setdefault(side, set()):
             used[side].add(direction)
             return side
-    preferred = anchor_side(box, target)
+    preferred = preferred or anchor_side(box, target)
     used.setdefault(preferred, set()).add(direction)
     return preferred
 
@@ -523,6 +538,7 @@ def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
         return cached
     positions = layout["positions"]
     edges = layout["spec"].get("edges", [])
+    automatic = not layout.get("fixed") and not layout["spec"].get("_legacy_swimlane")
     used: dict[str, dict[str, set[str]]] = {}
     plan: dict[int, tuple[str, str]] = {}
     for edge in edges:
@@ -555,8 +571,10 @@ def port_plan(layout: dict) -> dict[int, tuple[str, str]]:
         target = positions.get(edge.get("to"))
         if not source or not target:
             continue
-        start_side = pick_port(source, center(target), used.setdefault(edge["from"], {}), "out")
-        end_side = pick_port(target, center(source), used.setdefault(edge["to"], {}), "in")
+        start_side = pick_port(source, center(target), used.setdefault(edge["from"], {}), "out",
+                                preferred_port_side(source, target, "out", automatic))
+        end_side = pick_port(target, center(source), used.setdefault(edge["to"], {}), "in",
+                              preferred_port_side(source, target, "in", automatic))
         plan[id(edge)] = (start_side, end_side)
     layout["_port_plan"] = plan
     return plan
@@ -626,7 +644,14 @@ def runs_along_border(node: dict, p: Point, q: Point) -> bool:
 
 def route_score(layout: dict, edge: dict, points: list[Point]) -> tuple[float, int]:
     positions = layout["positions"]
-    score = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(points, points[1:])) + max(0, len(points) - 2) * 7
+    segments = list(zip(points, points[1:]))
+    score = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in segments) + max(0, len(points) - 2) * 7
+    # A tiny stub in front of a port reads as a kink; prefer a balanced turn between the boxes.
+    terminal = segments if len(segments) <= 2 else (segments[0], segments[-1])
+    for p, q in terminal:
+        length = math.hypot(q[0] - p[0], q[1] - p[1])
+        if 0 < length < 24:
+            score += (24 - length) * 3
     collisions = 0
     for node_id in {edge.get("from"), edge.get("to")}:
         node = positions.get(node_id)
@@ -689,6 +714,12 @@ def auto_route(layout: dict, edge: dict, start: Point, end: Point, occupied: lis
     a, b = layout["positions"][edge["from"]], layout["positions"][edge["to"]]
     candidates = [[start, end]] if straight_clear(a, b, start, end) else []
     candidates.extend(simplify_route(path) for path in route_detours(layout, start, end))
+    start_side, end_side = port_side_of(a, start), port_side_of(b, end)
+    if (a["kind"] != "decision" and b["kind"] != "decision" and start_side and end_side
+            and (start_side in ("top", "bottom")) != (end_side in ("top", "bottom"))):
+        # Perpendicular ports can meet with a single elbow instead of a jog.
+        corner = (start[0], end[1]) if start_side in ("top", "bottom") else (end[0], start[1])
+        candidates.append(simplify_route([start, corner, end]))
     if a["kind"] == "decision" or b["kind"] == "decision":
         for corner in ((start[0], end[1]), (end[0], start[1])):
             candidates.append(simplify_route([start, corner, end]))
@@ -774,14 +805,14 @@ def occupied_route_score(layout: dict, edge: dict, points: list[Point],
                          occupied: list[tuple[dict, list[Point]]]) -> tuple[int, int, int, bool, int, float]:
     score, collisions = route_score(layout, edge, points)
     p, q = points[-2:]
-    port_issues = sum(1 for _ in decision_port_issues(layout, edge, points))
-    port_issues += int(runs_along_border(layout["positions"][edge["to"]], p, q))
+    port_problem_count = sum(1 for _ in port_issues(layout, edge, points))
+    port_problem_count += int(runs_along_border(layout["positions"][edge["to"]], p, q))
     short = math.dist(p, q) < 12 or has_short_approach_dogleg(points)
     overlap = sum(routes_overlap(layout, edge, points, other, path)
                   or decision_branches_too_close(layout, edge, points, other, path)
                   for other, path in occupied)
     crossings = sum(route_crossings(points, path) for _, path in occupied)
-    return collisions, port_issues, overlap, short, crossings, score
+    return collisions, port_problem_count, overlap, short, crossings, score
 
 
 def segments_cross(first: Segment, second: Segment) -> bool:
@@ -1028,14 +1059,12 @@ def segment_hits_node(p: Point, q: Point, node: dict, *, inset: float) -> bool:
                for t in samples)
 
 
-def decision_port_issues(layout: dict, edge: dict, points: list[Point]):
-    """Apply the same tip direction and clearance rules to routing and validation."""
+def port_issues(layout: dict, edge: dict, points: list[Point]):
+    """Apply direction and clearance rules to diamond tips and rectangle side ports."""
     if len(points) < 2:
         return
     for end, sign in (("from", 1), ("to", -1)):
         node = layout["positions"][edge[end]]
-        if node["kind"] != "decision":
-            continue
         path = points[::sign]
         tip, neighbor = path[:2]
         side = port_side_of(node, tip)
@@ -1043,11 +1072,16 @@ def decision_port_issues(layout: dict, edge: dict, points: list[Point]):
             continue
         nx, ny = PORT_NORMALS[side]
         dx, dy = neighbor[0] - tip[0], neighbor[1] - tip[1]
-        if dx * nx + dy * ny < DECISION_PORT_CLEARANCE - 0.05 or abs(dx * ny - dy * nx) >= 0.5:
-            yield "decision-port-direction", edge[end]
-        if any(segment_hits_node(p, q, node, inset=-DECISION_CLEARANCE)
-               for p, q in zip(path[1:], path[2:])):
-            yield "decision-port-clearance", edge[end]
+        along, cross = dx * nx + dy * ny, abs(dx * ny - dy * nx)
+        if node["kind"] == "decision":
+            if along < DECISION_PORT_CLEARANCE - 0.05 or cross >= 0.5:
+                yield "decision-port-direction", edge[end]
+            if any(segment_hits_node(p, q, node, inset=-DECISION_CLEARANCE)
+                   for p, q in zip(path[1:], path[2:])):
+                yield "decision-port-clearance", edge[end]
+        elif along <= 0.5 or cross >= 0.5:
+            # Never leave or enter a rectangle sideways along its border.
+            yield "port-direction", edge[end]
 
 
 def on_border(box: dict, point: tuple[float, float]) -> bool:
@@ -1263,7 +1297,7 @@ def check(layout: dict) -> list[str]:
             report(f"arrow-off-border: {edge.get('from')} start")
         if len(points) < 2 or not on_border(target, points[-1]):
             report(f"arrow-off-border: {edge.get('to')} end")
-        for issue, node_id in decision_port_issues(layout, edge, points):
+        for issue, node_id in port_issues(layout, edge, points):
             report(f"{issue}: {edge['from']} -> {edge['to']} near {node_id}", visual=True)
         if len(points) >= 2:
             p, q = points[-2], points[-1]

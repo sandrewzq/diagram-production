@@ -15,7 +15,7 @@ Before delivering a diagram:
 
 The `arrow-short-dogleg` check flags a sideways jog of up to 20 SVG units between parallel legs traveling in the same direction when the final leg is at most 30 units. It checks explicit routes as well as automatically routed edges. Legacy imports report it as a visual warning for review.
 
-At a diamond tip, `decision-port-direction` checks the direction and length of the connecting segment. `decision-port-clearance` checks the remaining segments for clearance from that diamond, and `decision-branches-too-close` checks parallel segments from the same decision. These checks fail new layouts and report warnings on legacy imports.
+At a diamond tip, `decision-port-direction` checks the direction and length of the connecting segment. `decision-port-clearance` checks the remaining segments for clearance from that diamond, and `decision-branches-too-close` checks parallel segments from the same decision. `port-direction` checks that rectangle side ports are left and entered along their outward normal instead of sliding along the box border. These checks fail new layouts and report warnings on legacy imports.
 
 `edge-crossing` flags a connector passing through the interior of another connector's segment. Overlapping segments, connector crossings, labels on connectors, and colliding labels fail automatic layouts. For legacy imports, these checks report visual warnings while retaining the original coordinates.
 

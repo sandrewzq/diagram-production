@@ -535,6 +535,91 @@ def connector_crossings_are_reported(work: Path) -> None:
             raise SystemExit(f"expected a connector crossing diagnostic for legacy={legacy}: {result.stdout}")
 
 
+def cross_column_flows_use_side_ports(work: Path) -> None:
+    """Cross-lane sequential edges attach to facing side ports and center the gap channel."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "cross-column-sides.json"
+    output = spec.with_suffix(".html")
+    spec.write_text(json.dumps({
+        "type": "swimlane",
+        "lanes": [{"id": "upper", "name": "Upper"}, {"id": "lower", "name": "Lower"}],
+        "nodes": [
+            {"id": "start", "lane": "upper", "column": 0, "title": "Start"},
+            {"id": "down", "lane": "lower", "column": 1, "title": "Lower step"},
+            {"id": "up", "lane": "upper", "column": 2, "title": "Upper step"},
+        ],
+        "edges": [
+            {"from": "start", "to": "down", "kind": "flow"},
+            {"from": "down", "to": "up", "kind": "response"},
+        ],
+    }), encoding="utf-8")
+    run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+    markup = output.read_text(encoding="utf-8")
+    svg = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+    boxes = [element.attrib for element in svg.findall("./rect")
+             if "node" in element.attrib.get("class", "").split()]
+    paths = [element.attrib["d"].split() for element in svg.findall("./path[@class='edge']")]
+    if len(boxes) != 3 or len(paths) != 2:
+        raise SystemExit(f"expected 3 nodes and 2 edges, got {len(boxes)} / {len(paths)}")
+    for edge_index, (source, target) in enumerate(((boxes[0], boxes[1]), (boxes[1], boxes[2]))):
+        start_x = float(source["x"]) + float(source["width"])
+        start_y = float(source["y"]) + float(source["height"]) / 2
+        end_x = float(target["x"])
+        end_y = float(target["y"]) + float(target["height"]) / 2
+        path = paths[edge_index]
+        if (path[:3] != ["M", f"{start_x:.1f}", f"{start_y:.1f}"]
+                or path[3] != "H" or path[5] != "V" or path[7] != "H"
+                or path[8] != f"{end_x:.1f}" or path[6] != f"{end_y:.1f}"):
+            raise SystemExit(f"edge {edge_index} should use right-to-left side ports: {path}")
+        channel = float(path[4])
+        before, after = channel - start_x, end_x - channel
+        if min(before, after) < 20 or abs(before - after) > 1:
+            raise SystemExit(f"edge {edge_index} should center its vertical channel: {path}")
+
+
+def rectangle_ports_are_perpendicular(work: Path) -> None:
+    """A side port must leave horizontally along its normal, even when the target is a decision tip."""
+    import xml.etree.ElementTree as ET
+
+    spec = work / "perpendicular-ports.json"
+    output = spec.with_suffix(".html")
+    spec.write_text(json.dumps({
+        "type": "swimlane",
+        "lanes": [{"id": "requester", "name": "Requester"}, {"id": "service", "name": "Service"}],
+        "nodes": [
+            {"id": "prepare", "lane": "requester", "column": 0, "kind": "actor", "title": "Prepare"},
+            {"id": "validate", "lane": "service", "column": 1, "kind": "decision", "title": "Valid?"},
+            {"id": "done", "lane": "service", "column": 2, "kind": "state", "title": "Done"},
+        ],
+        "edges": [
+            {"from": "prepare", "to": "validate"},
+            {"from": "validate", "to": "done", "label": "yes"},
+        ],
+    }), encoding="utf-8")
+    run(PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "-o", str(output), "--check")
+    markup = output.read_text(encoding="utf-8")
+    svg = ET.fromstring(markup[markup.index("<svg"):markup.index("</svg>") + len("</svg>")])
+    path = svg.findall("./path[@class='edge']")[0].attrib["d"].split()
+    if path[3:8:2] != ["H", "V", "H"] or float(path[4]) <= float(path[1]):
+        raise SystemExit(f"a rectangle side port should leave along its normal: {path}")
+
+
+def sideways_port_route_is_reported(work: Path) -> None:
+    """A manual route that slides along a rectangle border fails validation."""
+    spec = work / "sideways-port.json"
+    spec.write_text(json.dumps({
+        "type": "process",
+        "lanes": [{"id": "fixed", "name": "Fixed", "height": 400}],
+        "nodes": [{"id": "a", "x": 100, "y": 100}, {"id": "b", "x": 500, "y": 100}],
+        "edges": [{"from": "a", "to": "b", "route": [[290, 139], [290, 250], [500, 250], [500, 139]]}],
+    }), encoding="utf-8")
+    result = subprocess.run([PYTHON, str(ROOT / "scripts/diagram.py"), str(spec), "--check"],
+                            text=True, capture_output=True)
+    if result.returncode != 1 or "port-direction: a -> b near a" not in result.stdout:
+        raise SystemExit(f"expected a port-direction diagnostic, got {result.stdout!r}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="diagram-roundtrip-") as directory:
         work = Path(directory)
@@ -561,6 +646,9 @@ def main() -> int:
         mixed_connector_layout(work)
         connector_collisions_are_reported(work)
         connector_crossings_are_reported(work)
+        cross_column_flows_use_side_ports(work)
+        rectangle_ports_are_perpendicular(work)
+        sideways_port_route_is_reported(work)
     print("roundtrip: PASS")
     return 0
 
