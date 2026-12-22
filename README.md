@@ -2,7 +2,7 @@
 
 用一份 JSON 描述图的结构，坐标全部由代码算，画完立即自检。
 
-给 agent 或人用的业务/技术图渲染器。不用拖拽、不手写 SVG 坐标：你只写「谁、在哪条泳道、接哪一步」，节点位置、泳道高度、连线折点、箭头落点全部自动算。改图只改 JSON 一行，不用重排整张图。输出是自带内联 SVG 的单文件 HTML，可以直接嵌进汇报文档。
+在 JSON 中写清每个步骤由谁负责、属于哪一列、接到哪里。渲染器计算节点位置、泳道高度和连线路径，生成可直接嵌入汇报文档的单文件 HTML。修改流程时优先编辑 JSON。
 
 零第三方依赖，纯 Python 标准库，macOS / Linux / Windows 都能跑。
 
@@ -10,7 +10,7 @@
 
 ## 支持哪些图
 
-一共 8 类，共用同一套「节点 + 连线」数据模型，区别只在泳道和节点样式的组织方式。
+共支持 8 类图。时序图使用参与者和消息，其余图使用节点和连线。
 
 | 图类型 | 什么时候用 | 主要元素 | 示例 |
 | --- | --- | --- | --- |
@@ -23,9 +23,13 @@
 | 时序图 Sequence | 读者要知道消息按时间先后怎么往返 | 参与者、按序的请求与响应 | `examples/sequence.json` |
 | 概览图 Overview | 读者要一张紧凑的全景，看几个部分怎么关联 | 分组节点、连线、短标签 | 参考 `examples/system-map.json` |
 
-`type` 字段只是描述性标签，写什么都不会影响渲染；真正决定画法的是你给了 `lanes`（走泳道布局）还是 `participants` + `messages`（走时序布局）。
+`type: sequence` 或提供非空的 `participants`、`messages` 会启用时序布局。其他图可通过 `lanes` 表达责任或系统边界。
 
-**端口怎么分配**：自动布局中，不同列的矩形之间优先连左右侧边（前进时右出左进，回退时左出右进），跨列折线的竖线通道落在列间空隙中间；上下边用于同列连接，或侧边已被反向连线占用时。判断节点相连时，自动布局会尽量对齐同泳道、相邻列的主路径，并优先给直行连线分配端口。独立出口使用不同尖点，并沿尖点朝外的方向出线。可在判断分支上设置 `"primary": true` 指定主路径。
+**连线规则**
+
+- 不同列的矩形优先右出左进，回退时左出右进。折线尽量走列间中央，进出端口时垂直于边框。
+- 双向连接发生交叉时，路由器会尝试成对调整两条线。还存在冲突时，优先重排回退、响应和依赖线，尝试其他端口和绕行通道，最多复查三轮。明确指定的 `route` 保持不动。
+- 判断节点优先使用四个尖点。尖点全部占用时，额外入线可以垂直落在斜边中点。使用 `"primary": true` 指定主分支。
 
 **什么时候该拆图**：一张图出现两个以上主要阅读方向、或者连线交叉多到看不清，就拆成几张各自聚焦的图。泳道只在「责任归属」或「系统边界」是这张图要讲的东西时才加。
 
@@ -60,8 +64,12 @@ python3 scripts/diagram.py examples/swimlane.json -o build/swimlane.html --check
 # 2. 只校验，不写文件
 python3 scripts/diagram.py examples/swimlane.json --check
 
-# 3. 跑回归测试（6 份示例往返 + 异常输入 + 更新检查）
+# 3. 只读诊断，打印端口、全部折点和校验结果
+python3 scripts/diagram.py build/swimlane.html --diagnose --svg-index 0
+
+# 4. 跑回归测试
 python3 tests/test_roundtrip.py
+python3 tests/test_quality.py
 python3 tests/test_update.py
 ```
 
@@ -72,7 +80,9 @@ python3 tests/test_update.py
 | `spec` | 输入的 JSON 文件（必填） |
 | `-o` / `--output` / `--out` | 输出的 HTML 路径；不写且带 `--png` 时按 PNG 文件名推导 |
 | `--png` | 用户明确要求截图或 PNG 时使用，额外导出图片 |
-| `--check` | 只校验，有问题退出码 1 |
+| `--check` | 校验失败返回 1。未指定输出路径时只校验 |
+| `--diagnose` | 只读诊断，接受 JSON、HTML、SVG，禁止同时指定输出文件或 PNG |
+| `--svg-index` | 诊断 HTML 时选择第几张内嵌 SVG，从 0 开始 |
 | `-q` / `--quiet` | 不打印过程信息 |
 
 ---
@@ -128,10 +138,12 @@ python3 scripts/check_update.py
 - `lanes`（可选）：每条泳道有 `id`、可见的 `name`，可选 `sub`、`style`、`fill`、`stroke`。
 - `nodes`：每个节点需要稳定的 `id`、可见的 `title`，可选 `sub`、`meta`、`tag`、`kind`、`lane`、`column`、`width`、`height`、`fill`、`stroke`。
 - `columns`：手写紧凑格式，每列有可选 `stage` 和 `nodes` 列表，渲染器会转成带列号的节点。两种写法都接受。
-- `edges`：需要 `from` 和 `to`，可选 `label`、`kind`、`color`、`primary`、`route`、`label_at`。新图不要写 `route`，让自动走线处理。
+- `edges`：需要 `from` 和 `to`，可选 `label`、`kind`、`color`、`primary`、`route`、`label_at`。优先使用自动走线。必要时只为受影响的边指定 `route`，用包含起点、折点和终点的坐标数组，每段必须水平或竖直。
 - `legend`（可选）：`{label, color}` 列表，用来解释颜色约定。
 
-节点样式 `kind` 可选值（决定配色）：
+**旧版布局兼容**　从 v1.0.12 开始，`columns`、`number`、`figure_meta` 和 `_viewbox` 不再触发旧版布局。希望保留旧版间距和样式时，在 JSON 顶层写入 `"_legacy_swimlane": true`，可参考 `examples/legacy-swimlane.json`。这个选项不会降低校验标准。仅对反解出的历史图，部分视觉和判断分支问题按警告报告。
+
+节点样式 `kind` 决定配色。
 
 | kind | 用途 |
 | --- | --- |
@@ -175,7 +187,7 @@ python3 scripts/check_update.py
 
 参与者框、竖向生命线、消息行、箭头方向、响应线型、标签位置、注释框全部自动算。`kind` 用 `response` 或 `return` 时线变虚线并指回发起方。
 
-`annotations` 不写 `y` 时自动排在对应消息行的下方（第一条注释跟在第 1 行后面）。校验器会拦下压住参与者框、超出画布、装不下文字的注释。
+`annotations` 不写 `y` 时自动排在对应消息行的下方，也可用 `after` 指定消息序号，从 1 开始。同一行的多条注释会向下堆叠，并给后续自动布局的消息行留出空间。
 
 ---
 
@@ -187,6 +199,9 @@ python3 scripts/check_update.py
 
 | 规则 | 拦什么 |
 | --- | --- |
+| `node-out-of-viewbox` / `edge-out-of-viewbox` | 节点或连线超出画布 |
+| `non-orthogonal` | 路径中出现斜线，包含手工路线的中间段 |
+| `edge-over-lane-text` / `label-over-lane-text` | 路径或标签压住泳道文字 |
 | `node-overlap` | 两个节点框重叠 |
 | `edge-cross` | 连线穿过无关节点的框 |
 | `edge-crossing` | 两条连线在各自的线段内部交叉 |
@@ -222,6 +237,7 @@ python3 scripts/check_update.py
 
 | 规则 | 拦什么 |
 | --- | --- |
+| `participant-out-of-viewbox` | 参与者框超出画布 |
 | `participant-overlap` | 参与者框重叠 |
 | `lifeline-out-of-viewbox` | 生命线超出画布 |
 | `message-order` | 消息行没有自上而下递增 |
@@ -231,9 +247,10 @@ python3 scripts/check_update.py
 | `message-outside-lifelines` | 消息跨到了参与者之外 |
 | `annotation-out-of-viewbox` | 注释框超出画布 |
 | `annotation-text-overflow` | 注释框装不下文字 |
-| `annotation-overlap` | 注释框压住参与者 |
+| `annotation-overlap` | 注释框压住参与者或其他注释 |
+| `annotation-over-message` | 注释框遮住消息线 |
 
-校验器只查几何和结构，**查不出业务含义对不对**。它在判断上刻意保守：过了校验只说明画得没毛病，节点和连线是否忠实于事实，要人自己对着原文核一遍。
+校验通过后仍需核对业务含义和实际显示效果。如果还有交叉，先用 `--diagnose` 查看两条线，再检查分支顺序、主路径和列。必要时可以局部指定路线。保留业务节点、判断结果和连线，避免为了通过校验改动业务逻辑。
 
 ---
 
@@ -248,14 +265,16 @@ python3 scripts/extract_svg.py old.html --svg-index 0 -o build/extracted.json
 # 一个文件里有多张图时全部反解
 python3 scripts/extract_svg.py report.html --all -d build/extracted
 
-# 改了之后重新渲染
+# 先重建原图，核对一致后再编辑 JSON
 python3 scripts/diagram.py build/extracted.json -o build/rebuilt.html --check
 
 # 比对新旧两张图的结构是否一致
 python3 scripts/verify_render.py old.html build/rebuilt.html
 ```
 
-`verify_render.py` 逐个比对元素坐标，输出最大偏差和是否一致：
+SVG 用 `data-id`、`data-lane`、`data-kind`、`data-from`、`data-to` 和连线序号保存节点及关系。反解时保留换行文字和两点直线。老图缺少这些字段时，依据图形位置、箭头、颜色和虚线推断，需要人工核对。
+
+`verify_render.py` 比较节点尺寸、菱形顶点、路径折点、时序线两端、线色、虚实线、箭头标记、文字位置和原图携带的关系标识。输出示例如下。
 
 ```
 elements: source 35 / rendered 35
@@ -273,7 +292,7 @@ result: MATCH
 
 | 脚本 | 0 | 1 | 2 |
 | --- | --- | --- | --- |
-| `diagram.py` | 成功 | `--check` 发现问题 | 读不了文件，或 spec 里没有任何可画的元素（仍会写出空图并打 warning） |
+| `diagram.py` | 成功 | `--check` 或 `--diagnose` 发现错误 | 读不了文件，或 spec 里没有任何可画的元素（仍会写出空图并打 warning） |
 | `extract_svg.py` | 成功 | 参数或结构问题 | 读不了文件，或没识别出任何图形（写 `type: unknown`） |
 | `verify_render.py` | 一致（MATCH） | 不一致（DIFFERENT） | — |
 
@@ -286,7 +305,15 @@ SKILL.md                     agent 使用说明
 README.md                    本文件
 agents/openai.yaml           Codex skill 元数据
 scripts/
-  diagram.py                 渲染 + 校验（主入口）
+  diagram.py                 命令行入口和只读诊断
+  model.py                   输入格式转换和文字测量
+  layout.py                  泳道、列和主路径布局
+  geometry.py                端口和几何计算
+  routing.py                 端口分配、路径选择和冲突重排
+  labels.py                  连线标签定位
+  validation.py              结构、几何和语义校验
+  render_svg.py              HTML 与内联 SVG 输出
+  sequence.py                时序图布局、校验和渲染
   extract_svg.py             从已有 HTML/SVG 反解出 JSON
   verify_render.py           比对两张图的结构
   check_update.py            检查上游提交，只提醒
@@ -299,6 +326,7 @@ references/
   legacy-svg.md              旧格式判定规则
 tests/
   test_roundtrip.py          渲染 → 反解 → 重渲染的一致性回归
+  test_quality.py            文档示例、复杂回路、校验和比对
   test_update.py             更新检查（离线运行）
 ```
 

@@ -1,13 +1,19 @@
 ---
 name: diagram-production
-description: Create and revise source-grounded business and technical diagrams as structured data, then render and validate them as HTML/SVG. Use for process flows, swimlanes, system maps, architecture views, data flows, lifecycles, sequences, and overview diagrams.
+description: Create, revise or diagnose business and technical diagrams from source material, JSON specs or HTML/SVG. Inspect layout problems and validate editable diagrams. Use for process flows, swimlanes, system maps, architecture views, data flows, lifecycles, sequences, and overview diagrams.
 metadata:
   short-description: Generate validated diagrams from structured specs
 ---
 
 # Diagram production
 
-Use this skill when the user needs a diagram that must remain editable, reproducible, and consistent across revisions. The skill is domain-neutral: do not assume a company, product, workflow, brand, or internal system. It is the single entry point for process flows, swimlanes, system maps, architecture views, data flows, lifecycles, sequences, and overview diagrams. It fully replaces the former swimlane-only workflow, including its legacy spec and CLI compatibility.
+Use the scripts relative to this skill directory. Keep specs and deliverables in the user's project.
+
+## Choose the operation
+
+- **Diagnose** when asked to inspect, review or explain a drawing. Use `python3 scripts/diagram.py source.html --diagnose --svg-index 0` or `python3 scripts/diagram.py spec.json --diagnose`. Report the affected nodes, ports, bends and likely cause. Compare the saved SVG with a proposed layout in memory when helpful. Do not write back, regenerate deliverables or change the skill in a diagnosis-only task. A screenshot alone supports visual findings, not exact SVG coordinates. Stop after reporting.
+- **Revise** from the editable JSON whenever available. For HTML/SVG alone follow [legacy extraction](references/legacy-svg.md) first. Compare changed relations against the request and preserve all unrelated semantics.
+- **Create** from source evidence using [spec format](references/spec-format.md) and the workflow below. Keep project-specific assumptions outside this skill.
 
 ## Check for updates once per session
 
@@ -39,9 +45,9 @@ For type selection and density decisions, read [references/diagram-types.md](ref
 1. Identify the reader's primary question and choose one diagram type.
 2. Extract the semantic inventory before drawing: actors, systems, states, actions, data objects, boundaries, outcomes, and unresolved assumptions.
 3. Present the proposed lanes, nodes, and edges as a short text list before rendering when the user is still deciding the business meaning.
-4. Write or update the JSON spec. Use semantic IDs and columns; do not add pixel coordinates for a new diagram.
-5. Render with `scripts/diagram.py`.
-6. Run the same command with `--check`. Fix dangling edges, overlaps, lane overflow, connector crossings, decision branches, and text overflow before delivery. Review any quality warnings on legacy diagrams. Trace any `edge-crossing` through both connectors, and use the [layout rules](references/layout-rules.md) when adjusting rows or routing.
+4. Write or update the JSON spec. Start with semantic IDs and columns. Leave coordinates to the renderer.
+5. Render and validate together using `python3 scripts/diagram.py spec.json -o diagram.html --check`. Review warnings and [quality gates](references/quality-gates.md).
+6. For conflicts, inspect both routes with `--diagnose`. Keep the business inventory intact. Check lane assignments, columns, primary outcomes and branch order. Let the router retry ports and channels. If necessary pin just the affected orthogonal `route` in JSON and recheck. Split dense views only when that preserves the requested scope. Never drop edges, merge steps, change outcomes or enable legacy warnings just to pass validation.
 7. Inspect the rendered HTML at the target viewport. Trace each branch from start to finish, including distinct relations that meet at the same node. Compare the rendered relationships with the source inventory after layout revisions. Keep any screenshots used for inspection outside the deliverable directory.
 8. Deliver the HTML with its editable JSON spec. Export a PNG when the user explicitly requests a screenshot or PNG.
 
@@ -58,7 +64,7 @@ python3 scripts/extract_svg.py source.html --fig 10 -o fig10.json
 python3 scripts/extract_svg.py source.html --all -d specs/
 ~~~
 
-Extraction preserves visible labels, their `label_at` coordinates, approximate lanes, node geometry, legacy `w/h` aliases, `_rhythm`, `figure_meta`, `number`, lane padding, and orthogonal routes. It cannot recover business meaning that is not present in the artwork, so review the extracted node and edge list before editing. Extracted specs carry `_legacy_extracted: true`; historical ambiguities such as an unlabeled decision are reported as warnings during `--check`. Use `--svg-index` when a document contains more than one SVG.
+Current SVG exports carry node IDs, lane membership and edge semantics. Extraction preserves wrapped lines, label coordinates and orthogonal geometry. Older exports rely on visible evidence. Verify the baseline rebuild before making intentional changes. It cannot recover business meaning that is not present in the artwork, so review the extracted node and edge list before editing. Extracted specs carry `_legacy_extracted: true`; historical ambiguities such as an unlabeled decision are reported as warnings during `--check`. Use `--svg-index` when a document contains more than one SVG.
 
 ## Layout rules
 
@@ -85,11 +91,9 @@ When the user explicitly requests a screenshot or PNG, add `--png build/swimlane
 
 ## Compatibility with legacy swimlane specs
 
-The renderer accepts the former swimlane fields: `columns`, `w`/`h`, `x`/`y`, `shape`, `cls`, `meta_cls`, `tag_cls`, `meta_y`, `tag_y`, `pad_top`, `pad_bottom`, `_h_fixed`, `_viewbox`, `_rhythm`, `palette`, `labels`, `ext`, `dash`, `route`, and `label_at`. Existing fixed-coordinate specs keep their coordinates; new diagrams should continue to omit coordinates and use semantic columns.
+The renderer accepts the former swimlane fields: `columns`, `w`/`h`, `x`/`y`, `shape`, `cls`, `meta_cls`, `tag_cls`, `meta_y`, `tag_y`, `pad_top`, `pad_bottom`, `_h_fixed`, `_viewbox`, `_rhythm`, `palette`, `labels`, `ext`, `dash`, `route`, and `label_at`. Only `_legacy_swimlane: true` selects historical spacing. Compact `columns` and caption metadata use normal validation. Existing fixed-coordinate specs retain their coordinates.
 
 The CLI also accepts the former aliases `--out`, `--png`, and `-q`. The verification helper accepts both `source.html rendered.html` and the legacy `source.html --spec spec.json --html rendered.html` form.
-
-Read references/spec-format.md for the schema and references/quality-gates.md for the checks to apply before delivery.
 
 ## Boundaries
 
@@ -101,4 +105,4 @@ For interactions over time, use `type: sequence` with `participants`, `messages`
 
 Run `--check` to catch overlapping participants, invalid message references, non-monotonic rows, endpoint drift, out-of-viewBox geometry, and annotation overflow. Existing actor/lifeline/message SVGs can be extracted with the same `extract_svg.py` workflow; malformed historical arrow polygons are reported as warnings rather than silently treated as business semantics.
 
-A spec that defines no diagram elements is reported as a warning and exits with code 2 instead of passing silently. An annotation without coordinates is placed after its associated message row. The sequence checker rejects annotation boxes that cover participant boxes. When extraction recognizes no diagram elements, it writes `type: unknown`, records and prints an incomplete-extraction warning, and exits with code 2, so a source that uses only unclassified inline SVG is not mistaken for a successful reverse engineering result.
+A spec that defines no diagram elements is reported as a warning and exits with code 2 instead of passing silently. An annotation without coordinates is placed after its associated message row. Notes after the same message stack vertically. The checker rejects overlapping annotations and boxes that cover participants or message lines. When extraction recognizes no diagram elements, it writes `type: unknown`, records and prints an incomplete-extraction warning, and exits with code 2, so a source that uses only unclassified inline SVG is not mistaken for a successful reverse engineering result.

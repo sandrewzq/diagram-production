@@ -20,7 +20,7 @@ NUMBER = r"-?(?:\d+\.?\d*|\.\d+)"
 
 def attr(tag: str, name: str, default: str = "") -> str:
     match = re.search(r'(?<![\w-])' + re.escape(name) + r'="([^"]*)"', tag)
-    return match.group(1) if match else default
+    return html.unescape(match.group(1)) if match else default
 
 
 def text_value(value: str) -> str:
@@ -29,12 +29,47 @@ def text_value(value: str) -> str:
 
 def text_in(block: str, classes: tuple[str, ...]) -> str:
     for cls in classes:
-        match = re.search(r'<text[^>]*class="[^"]*\b' + re.escape(cls) + r'\b[^"]*"[^>]*>(.*?)</text>', block, re.S)
-        if match:
-            value = text_value(match.group(1))
-            if value:
-                return value
+        pattern = r'<text\b[^>]*class="[^"]*\b' + re.escape(cls) + r'\b[^"]*"[^>]*>(.*?)</text>'
+        lines = re.findall(pattern, block, re.S)
+        if lines:
+            return "\n".join(html.unescape(re.sub(r"<[^>]+>", "", line)) for line in lines)
     return ""
+
+
+def following_text(svg: str, offset: int) -> str:
+    """A node can contain many wrapped lines. Stop at the next shape."""
+    stop = re.compile(r'<(?:rect|polygon|path)\b', re.I).search(svg, offset)
+    return svg[offset:stop.start() if stop else len(svg)]
+
+
+def node_fields(tag: str, block: str = "") -> dict:
+    fields = {}
+    for key in ("id", "kind", "lane", "fill", "stroke", "column"):
+        value = attr(tag, key if key in ("fill", "stroke") else "data-" + key)
+        if value:
+            fields[key] = int(value) if key == "column" else value
+    for name in ("meta", "tag"):
+        lines = re.findall(r'<text\b[^>]*data-field="' + name + r'"[^>]*>(.*?)</text>', block, re.S)
+        if lines:
+            fields[name] = "\n".join(html.unescape(line) for line in lines)
+            fields.setdefault("tag" if name == "meta" else "meta", "")
+    return fields
+
+
+def edge_kind(tag: str) -> str:
+    """Older exports encode return and response with the same dash but different markers."""
+    if attr(tag, "data-kind"):
+        return attr(tag, "data-kind")
+    classes = attr(tag, "class").split()
+    marker, stroke = attr(tag, "marker-end"), attr(tag, "stroke").lower()
+    dashed = attr(tag, "stroke-dasharray") not in ("", "none", "0")
+    if "ext" in classes or "arrowPurple" in marker or stroke == "#7c3aed":
+        return "external"
+    if "dash" in classes or "arrowAmber" in marker or stroke == "#b45309":
+        return "dependency"
+    if "arrowBlue" in marker or stroke == "#2563eb":
+        return "response" if dashed else "request"
+    return "return" if dashed else "flow"
 
 
 def footer_lines(block: str) -> list[tuple[str, float | None]]:
@@ -131,7 +166,7 @@ def extract_sequence(svg: str, title: str = "Extracted sequence", metadata: dict
         attrs, body = match.groups()
         classes = attr(re.search(r'<text\b[^>]*>', match.group(0), re.I).group(0), "class", "")
         text_items.append({"x": float(attr(match.group(0), "x", 0)), "y": float(attr(match.group(0), "y", 0)),
-                           "class": classes, "value": text_value(body)})
+                           "class": classes, "value": text_value(body), "edge": attr(attrs, "data-edge-index")})
 
     actors = []
     for match in re.finditer(r'<rect\b[^>]*class="([^"]*\bactor\b[^"]*)"[^>]*>', svg, re.I):
@@ -144,11 +179,12 @@ def extract_sequence(svg: str, title: str = "Extracted sequence", metadata: dict
         classes = attr(tag, "class").split()
         visual = next((token for token in classes if token not in {"actor"}), "actor")
         actors.append({"x": x, "y": y, "width": w, "height": h, "w": w, "h": h,
-                       "title": text or f"Participant {len(actors) + 1}", "cls": visual})
+                       "title": text or f"Participant {len(actors) + 1}", "cls": visual, **node_fields(tag)})
     actors.sort(key=lambda item: (item["x"], item["y"]))
     used: dict[str, int] = {}
     for actor in actors:
-        actor["id"] = _sequence_id(actor["title"], used)
+        if not actor.get("id"):
+            actor["id"] = _sequence_id(actor["title"], used)
     def participant_for_x(x: float) -> dict | None:
         return min(actors, key=lambda item: abs((item["x"] + item["width"] / 2) - x)) if actors else None
 
@@ -166,15 +202,18 @@ def extract_sequence(svg: str, title: str = "Extracted sequence", metadata: dict
         if abs(y1 - y2) > 1.0:
             continue
         source, target = participant_for_x(x1), participant_for_x(x2)
-        messages.append({"x1": x1, "x2": x2, "y": y1, "from": source["id"] if source else "", "to": target["id"] if target else "",
-                         "kind": "response" if "ret" in classes.split() else "flow",
+        messages.append({"x1": x1, "x2": x2, "y": y1, "from": attr(tag, "data-from") or (source["id"] if source else ""),
+                         "to": attr(tag, "data-to") or (target["id"] if target else ""),
+                         "kind": attr(tag, "data-kind") or ("response" if "ret" in classes.split() else "flow"),
+                         **({"ret": True} if "ret" in classes.split() else {}),
                          **({"color": attr(tag, "stroke", "")} if attr(tag, "stroke", "") else {})})
     messages.sort(key=lambda item: item["y"])
     labels = [item for item in text_items if "lbl" in item["class"] or "flow-label" in item["class"]]
     for label in labels:
         if not messages:
             break
-        nearest = min(messages, key=lambda item: abs(item["y"] - label["y"]))
+        index = int(label["edge"]) if label["edge"].isdigit() else -1
+        nearest = messages[index] if 0 <= index < len(messages) else min(messages, key=lambda item: abs(item["y"] - label["y"]))
         nearest["label"] = label["value"]
         nearest["label_at"] = [label["x"], label["y"]]
     for message in messages:
@@ -187,7 +226,7 @@ def extract_sequence(svg: str, title: str = "Extracted sequence", metadata: dict
         x, y, w, h = float(attr(tag, "x", 0)), float(attr(tag, "y", 0)), float(attr(tag, "width", 0)), float(attr(tag, "height", 0))
         tag_candidates = [item for item in text_items if "tag-t" in item["class"] and x - 24 <= item["x"] <= x + w + 24 and y - 4 <= item["y"] <= y + h + 18]
         text = min(tag_candidates or [item for item in text_items if "tag-t" in item["class"]], key=lambda item: abs(item["x"] - x) + abs(item["y"] - (y + h)), default={"value": ""})["value"]
-        annotations.append({"x": x, "y": y, "width": w, "height": h, "text": text})
+        annotations.append({"x": x, "y": y, "width": w, "height": h, "text": text, **node_fields(tag)})
 
     warnings = []
     for match in re.finditer(r'<polygon\b[^>]*>', svg, re.I):
@@ -211,23 +250,28 @@ def extract_sequence(svg: str, title: str = "Extracted sequence", metadata: dict
 
 def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | None = None) -> dict:
     metadata = metadata or {}
-    if re.search(r'<rect\b[^>]*class="[^"]*\bactor\b', svg, re.I) and re.search(r'<line\b[^>]*class="[^"]*\bmsg\b', svg, re.I):
+    svg_tag = re.search(r"<svg\b[^>]*>", svg, re.I).group(0)
+    if (attr(svg_tag, "data-diagram-type") == "sequence" or
+            (re.search(r'<rect\b[^>]*class="[^"]*\bactor\b', svg, re.I)
+             and re.search(r'<line\b[^>]*class="[^"]*\bmsg\b', svg, re.I))):
         return extract_sequence(svg, title, metadata)
-    viewbox = attr(re.search(r"<svg\b[^>]*>", svg).group(0), "viewBox", "0 0 1200 800")
+    viewbox = attr(svg_tag, "viewBox", "0 0 1200 800")
     numbers = [float(value) for value in viewbox.split()]
     lanes = []
     for match in re.finditer(r'<rect\b[^>]*class="([^"]*(?:lane|band)[^"]*)"[^>]*>', svg, re.I):
         tag = match.group(0)
         classes = attr(tag, "class").split()
         style = next((token for token in classes if token not in {"lane", "lane-band", "band"}), "")
-        lane_id = re.sub(r"[^A-Za-z0-9_-]", "", attr(tag, "data-lane", "")) or style or f"lane{len(lanes) + 1}"
+        lane_id = attr(tag, "data-lane") or style or f"lane{len(lanes) + 1}"
+        if not attr(tag, "data-lane") and any(item["id"] == lane_id for item in lanes):
+            lane_id = f"lane{len(lanes) + 1}"
         y, height = float(attr(tag, "y", 0)), float(attr(tag, "height", 0))
-        following = svg[match.end():match.end() + 1200]
-        stop = re.search(r'<(?:rect|polygon|path)\b', following)
-        head = following[:stop.start()] if stop else following
-        lanes.append({"id": lane_id, "name": text_in(head, ("lane-title", "lane-label")),
+        head = following_text(svg, match.end())
+        stage = text_in(head, ("lane-stage",))
+        lanes.append({"id": lane_id, "stage": stage, "name": text_in(head, ("lane-title", "lane-label")),
                       "sub": text_in(head, ("lane-sub",)), "style": style, "_y": y, "_height": height,
-                      "_x": float(attr(tag, "x", 0))})
+                      "_x": float(attr(tag, "x", 0)),
+                      **{k: attr(tag, k) for k in ("fill", "stroke") if attr(tag, k)}})
 
     def lane_for(y: float) -> str | None:
         for lane in lanes:
@@ -240,11 +284,12 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
         tag = match.group(0)
         x, y = float(attr(tag, "x", 0)), float(attr(tag, "y", 0))
         width, height = float(attr(tag, "width", 0)), float(attr(tag, "height", 0))
-        following = svg[match.end():match.end() + 1000]
-        stop = re.search(r'<(?:rect|polygon|path)\b', following)
-        block = following[:stop.start()] if stop else following
+        block = following_text(svg, match.end())
         classes = attr(tag, "class")
-        kind = "external" if ("external" in classes or "ext" in classes) else "process"
+        kind = next((cls for cls in classes.split() if cls in
+                     {"actor", "process", "system", "external", "data", "state", "note"}), "process")
+        if "ext" in classes.split():
+            kind = "external"
         node = {"x": x, "y": y, "width": width, "height": height, "w": width, "h": height,
                           "lane": lane_for(y + height / 2), "kind": kind,
                           "title": text_in(block, ("node-title", "nd-title")),
@@ -255,8 +300,9 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
         if meta_only or tag_only:
             node["meta"], node["tag"] = meta_only, tag_only
         elif len(footers) >= 2:
-            # The renderer draws `meta` above `tag` as two plain footer lines.
-            node["meta"], node["tag"] = footers[0][0], footers[1][0]
+            # Legacy footers are unmarked. Preserve all visible lines in order.
+            node["meta"] = "\n".join(text for text, _ in footers[:-1])
+            node["tag"] = footers[-1][0]
         elif footers:
             node["meta"] = footers[0][0]
         visual_class = next((token for token in classes.split() if token in {"bpm", "ext", "external"}), "")
@@ -268,7 +314,15 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
         if meta_y is None and not (meta_only or tag_only) and footers:
             meta_y = footers[0][1]
             if len(footers) >= 2:
-                tag_y = footers[1][1]
+                meta_y, tag_y = footers[-2][1], footers[-1][1]
+        for field in ("meta", "tag"):
+            marked = re.findall(r'<text\b[^>]*data-field="' + field + r'"[^>]*>', block)
+            if marked:
+                baseline = float(attr(marked[-1], "y", 0))
+                if field == "meta":
+                    meta_y = baseline
+                else:
+                    tag_y = baseline
         title_y, sub_y = text_y_in(block, ("nd-title", "node-title")), text_y_in(block, ("nd-sub", "node-sub"))
         if title_y is not None:
             node["title_y"] = title_y
@@ -278,6 +332,7 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
             node["meta_y"] = meta_y
         if tag_y is not None:
             node["tag_y"] = tag_y
+        node.update(node_fields(tag, block))
         raw_nodes.append(node)
     for match in re.finditer(r'<polygon\b[^>]*class="[^"]*\bdecision\b[^"]*"[^>]*>', svg, re.I):
         tag = match.group(0)
@@ -286,9 +341,7 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
             continue
         xs, ys = values[0::2], values[1::2]
         x, y, width, height = min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
-        following = svg[match.end():match.end() + 800]
-        stop = re.search(r'<(?:rect|polygon|path)\b', following)
-        block = following[:stop.start()] if stop else following
+        block = following_text(svg, match.end())
         decision = {"x": x, "y": y, "width": width, "height": height, "w": width, "h": height,
                     "lane": lane_for(y + height / 2), "kind": "decision",
                     "title": text_in(block, ("decision-title", "node-title")),
@@ -298,51 +351,75 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
             decision["title_y"] = title_y
         if sub_y is not None:
             decision["sub_y"] = sub_y
+        decision.update(node_fields(tag, block))
         raw_nodes.append(decision)
     raw_nodes.sort(key=lambda item: (item["x"], item["y"]))
-    used: dict[str, int] = {}
+    used = {node["id"] for node in raw_nodes if node.get("id")}
     for node in raw_nodes:
+        if node.get("id"):
+            continue
         base = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", node["title"])[:18] or "node"
-        used[base] = used.get(base, 0) + 1
-        node["id"] = base if used[base] == 1 else f"{base}{used[base]}"
+        candidate, suffix = base, 1
+        while candidate in used:
+            suffix += 1
+            candidate = f"{base}{suffix}"
+        node["id"] = candidate
+        used.add(candidate)
 
     def nearest(point: list[float]) -> dict | None:
         candidates = sorted(raw_nodes, key=lambda node: box_distance((point[0], point[1]), node))
         return candidates[0] if candidates and box_distance((point[0], point[1]), candidates[0]) <= 30 else None
 
+    extraction_warnings = []
     edges = []
     for match in re.finditer(r'<path\b[^>]*class="([^"]*(?:edge|arrow)[^"]*)"[^>]*>', svg, re.I):
         tag = match.group(0)
         points = points_from_path(attr(tag, "d", ""))
         if len(points) < 2:
+            extraction_warnings.append("incomplete edge path omitted")
             continue
-        start, end = nearest(points[0]), nearest(points[-1])
-        if not start or not end:
+        edge = {"route": points, "kind": edge_kind(tag)}
+        for key, tip in (("from", points[0]), ("to", points[-1])):
+            node_id = attr(tag, "data-" + key)
+            if not node_id:
+                match_node = nearest(tip)
+                if not match_node:
+                    break
+                node_id = match_node["id"]
+            edge[key] = node_id
+        if "from" not in edge or "to" not in edge:
+            extraction_warnings.append(f"could not resolve both ends of edge {points[0]} -> {points[-1]}")
             continue
-        edge = {"from": start["id"], "to": end["id"]}
-        if len(points) > 2:
-            edge["route"] = points
-        edge_classes = attr(tag, "class")
-        if "ext" in edge_classes:
+        if attr(tag, "stroke"):
+            edge["color"] = attr(tag, "stroke")
+        if attr(tag, "data-primary") == "true":
+            edge["primary"] = True
+        if "arrowPurple" in attr(tag, "marker-end") and edge["kind"] != "external":
             edge["ext"] = True
-        if "dash" in edge_classes:
+        elif attr(tag, "stroke-dasharray") and edge["kind"] in ("flow", "request"):
             edge["dash"] = True
-            edge["kind"] = "dependency"
-        else:
-            edge["kind"] = "flow"
         edges.append(edge)
 
     labels = []
+    assigned_edges: set[int] = set()
     for match in re.finditer(r'<text\b[^>]*class="[^"]*(?:edge-label|flow-label)[^"]*"[^>]*>.*?</text>', svg, re.S | re.I):
         tag = match.group(0)
         body = re.search(r'>((?:(?!</text>).)*)</text>', tag, re.S | re.I)
         value = text_value(body.group(1) if body else "")
         if value:
             classes = attr(tag, "class")
-            labels.append((float(attr(tag, "x", 0)), float(attr(tag, "y", 0)), value, "ext" in classes, "bpm" in classes))
-    assigned_edges: set[int] = set()
+            x, y = float(attr(tag, "x", 0)), float(attr(tag, "y", 0))
+            reference = attr(tag, "data-edge-index")
+            if reference.isdigit() and int(reference) < len(edges):
+                index = int(reference)
+                edges[index].update(label=value, label_at=[x, y])
+                assigned_edges.add(index)
+                continue
+            labels.append((x, y, value, "ext" in classes, "bpm" in classes, attr(tag, "data-free-label")))
     attached_labels: set[int] = set()
-    for label_index, (x, y, value, _, _) in enumerate(labels):
+    for label_index, (x, y, value, _, _, free) in enumerate(labels):
+        if free:
+            continue
         if not edges:
             break
         def segment_score(point: tuple[float, float], a: list[float], b: list[float]) -> float:
@@ -353,16 +430,11 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
             endpoint_penalty = 18.0 if t < 0.12 or t > 0.88 else 0.0
             return ((point[0] - px) ** 2 + (point[1] - py) ** 2) ** 0.5 + endpoint_penalty
         def label_distance(edge: dict) -> float:
-            route = edge.get("route", [])
-            if not route:
-                start = next(node for node in raw_nodes if node["id"] == edge["from"])
-                end = next(node for node in raw_nodes if node["id"] == edge["to"])
-                route = [[start["x"] + start["width"], start["y"] + start["height"] / 2],
-                         [end["x"], end["y"] + end["height"] / 2]]
+            route = edge["route"]
             return min(segment_score((x, y), a, b) for a, b in zip(route, route[1:]))
         candidates = [(label_distance(edge), index) for index, edge in enumerate(edges) if index not in assigned_edges]
         if not candidates:
-            candidates = [(label_distance(edge), index) for index, edge in enumerate(edges)]
+            continue
         _, nearest_index = min(candidates)
         nearest_edge = edges[nearest_index]
         assigned_edges.add(nearest_index)
@@ -379,17 +451,18 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
         ordered_columns.append({"stage": "", "nodes": []})
         for node in sorted(columns[column], key=lambda item: item["y"]):
             item = dict(node)
-            item["column"] = len(ordered_columns) - 1
+            item.setdefault("column", len(ordered_columns) - 1)
             ordered_columns[-1]["nodes"].append(item)
     clean_lanes = []
     for lane in lanes:
         members = [node for node in raw_nodes if node.get("lane") == lane["id"]]
         top_pad = min((node["y"] for node in members), default=lane["_y"]) - lane["_y"]
         bottom_pad = lane["_y"] + lane["_height"] - max((node["y"] + node["height"] for node in members), default=lane["_y"] + lane["_height"])
-        clean_lanes.append({"id": lane["id"], "name": lane.get("name", ""), "sub": lane.get("sub", ""), "style": lane.get("style", ""),
+        clean_lanes.append({"id": lane["id"], "stage": lane["stage"], "name": lane.get("name", ""), "sub": lane.get("sub", ""), "style": lane.get("style", ""),
+                            **{key: lane[key] for key in ("fill", "stroke") if key in lane},
                             "y": lane["_y"], "_h_fixed": lane["_height"], "pad_top": top_pad, "pad_bottom": bottom_pad})
     free_labels = [{"text": value, "x": x, "y": y, **({"ext": ext} if ext else {}), **({"cls": "bpm"} if bpm else {})}
-                   for index, (x, y, value, ext, bpm) in enumerate(labels) if index not in attached_labels]
+                   for index, (x, y, value, ext, bpm, _) in enumerate(labels) if index not in attached_labels]
     title_offsets, sub_offsets, meta_bottoms, tag_bottoms = Counter(), Counter(), Counter(), Counter()
     for node in raw_nodes:
         if node.get("title_y") is not None:
@@ -415,11 +488,14 @@ def extract_svg(svg: str, title: str = "Extracted diagram", metadata: dict | Non
         re.search(r'class="[^\"]*lane-band', svg, re.I)
         or re.search(r'class="[^\"]*\bnd-(?:title|sub|meta|tag)\b', svg, re.I)
         or any(lane["_x"] < 13.0 for lane in lanes))
-    extraction_warnings = []
+    if not legacy_source:
+        # In current layouts the first baseline is not the line spacing.
+        rhythm = {key: float(attr(svg_tag, "data-step-" + key))
+                  for key in ("title", "sub") if attr(svg_tag, "data-step-" + key)}
     if not raw_nodes and not edges and not lanes:
         extraction_warnings.append("no recognized diagram elements were found; extracted spec may be incomplete")
     recognized = bool(raw_nodes or edges or lanes or free_labels)
-    spec = {"type": ("swimlane" if lanes else "process") if recognized else "unknown",
+    spec = {"type": (attr(svg_tag, "data-diagram-type") or ("swimlane" if lanes else "process")) if recognized else "unknown",
             "title": metadata.get("title", title),
             "subtitle": metadata.get("subtitle", "Extracted from existing SVG/HTML."),
             "number": metadata.get("number"), "figure_meta": metadata.get("figure_meta", ""),

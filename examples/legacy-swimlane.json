@@ -1,4 +1,5 @@
 {
+  "_legacy_swimlane": true,
   "number": "1",
   "title": "Legacy-compatible review flow",
   "subtitle": "The former swimlane spec shape remains accepted.",
